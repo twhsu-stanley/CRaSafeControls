@@ -67,8 +67,9 @@ def run_simulation(metric, config, reference, pretrained, theta, gamma, adaptive
         weight_slack=config.slack_weight, eta_ccm=config.eta,
         ccm_rate=config.rate, dt=config.dt, true_uncertainty=plant,
     ))
-    # Each arm starts from the same scores and update counters, with its own copy.
+    # Share learned Theta and counters; choose a mode-specific CP score window.
     learner = clone_learner(pretrained, system)
+    initial_quantile = learner.Q_k
     planner = make_planner(system, config)
     geodesic = GeodesicSolver(9, config.geo_degree, config.geo_nodes,
                               system.W_fcn, system.dW_dxi_fcn, system.dW_dai_fcn)
@@ -161,5 +162,6 @@ def run_simulation(metric, config, reference, pretrained, theta, gamma, adaptive
 
     # Group samples by field; each output array has time along its first axis.
     result = {key: np.asarray([row[key] for row in rows]) for key in rows[0]}
-    outcome.update(mpc_replans=len(solve_seconds), wall_seconds=time.perf_counter()-begin)
+    outcome.update(mpc_replans=len(solve_seconds), wall_seconds=time.perf_counter()-begin,
+                   cp_score_kind=learner.cp_score_kind, initial_quantile=initial_quantile)
     return result, events, outcome

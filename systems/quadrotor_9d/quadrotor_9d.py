@@ -12,16 +12,32 @@ import numpy as np
 from systems.control_affine_system import ControlAffineSystem
 
 
-# Fixed entrywise bounds, independent of the sampled initial representation.
+# Legacy model's fixed bounds, independent of the sampled initial representation.
 # With a in [-1, 1]^4, |Theta @ a| <= [0.6, 0.6, 0.6, 0.16, 0.16],
 # which fits the physical-parameter domains of the bundled CCMs.
 THETA_UPPER = np.broadcast_to(np.array([.15, .15, .15, .04, .04])[:, None], (5, 4)).copy()
 THETA_LOWER = -THETA_UPPER
 
+# The wind-aware model adds constant horizontal accelerations. These fixed
+# limits cover interval fits from the 1.44--2.63 m/s experiment with headroom.
+WIND_B_LIMITS = np.array([1., 2.5, .66, .25, .25, 1.25, 3.])
+WIND_THETA_UPPER = np.broadcast_to(
+    np.array([.20, .55, .15, .05, .05, .27, .65])[:, None], (7, 4)
+).copy()
 
-def initial_representation(seed=42):
+
+def representation_bounds(parameter_dim=5):
+    """Return the fixed Theta box for a legacy or wind-aware metric family."""
+    if parameter_dim not in (5, 7):
+        raise ValueError("The uncertainty model must have five or seven coefficients")
+    upper = THETA_UPPER if parameter_dim == 5 else WIND_THETA_UPPER
+    return -upper.copy(), upper.copy()
+
+
+def initial_representation(seed=42, parameter_dim=5):
     """Draw all entries uniformly from the fixed box, as in planar_quad."""
-    return np.random.default_rng(seed).uniform(THETA_LOWER, THETA_UPPER)
+    lower, upper = representation_bounds(parameter_dim)
+    return np.random.default_rng(seed).uniform(lower, upper)
 
 
 # Reproducible default for callers without an explicit Theta_init. Experiments
@@ -31,15 +47,17 @@ THETA_INITIAL = initial_representation()
 
 class QUADROTOR_9D(ControlAffineSystem):
     xdim, udim, adim = 9, 4, 4
-    theta_shape = (5, 4)
 
     def __init__(self, metric, params=None):
         params = dict(params or {})
         self.metric = metric
+        self.parameter_dim = getattr(metric, "adim", 5)
+        self.theta_shape = (self.parameter_dim, self.adim)
+        self.theta_lower, self.theta_upper = representation_bounds(self.parameter_dim)
         self.grav = float(params.get("g", 9.81))
         if self.grav != 9.81:
             raise ValueError("The CCM metrics use g=9.81")
-        self.set_representation(params.get("Theta_init", THETA_INITIAL))
+        self.set_representation(params.get("Theta_init", initial_representation(parameter_dim=self.parameter_dim)))
         self.true_uncertainty_fcn = params.get("true_uncertainty")
         if self.true_uncertainty_fcn is not None and not callable(self.true_uncertainty_fcn):
             raise TypeError("true_uncertainty must be callable as w(x,t)")
@@ -102,34 +120,38 @@ class QUADROTOR_9D(ControlAffineSystem):
         return np.vstack(rows)
 
     def psi(self, x):
-        """Return the prescribed 9x5 feature matrix used in Y_Theta = Psi @ Theta.
+        """Return the feature matrix used in Y_Theta = Psi @ Theta.
 
         Columns represent x/y linear drag, a payload-like thrust-direction term,
         and additive roll/pitch Euler-rate biases. These features approximate
         the physical disturbance; they do not generate the simulated true w.
+        Seven-coefficient metrics also include constant x/y accelerations, so
+        wind forces remain representable when horizontal velocity is zero.
         """
         symbolic = type(x[0]).__module__.startswith("casadi")
         x = np.asarray(x, dtype=object if symbolic else float).reshape(self.xdim)
         bx, by, bz = self._thrust_direction(x)
-        result = np.zeros((self.xdim, 5),dtype=object if symbolic else float)
+        result = np.zeros((self.xdim, self.parameter_dim),dtype=object if symbolic else float)
         result[3, 0], result[4, 1] = -x[3], -x[4]
         for i,value in enumerate((bx,by,bz)):
             result[3+i,2] = -self.grav*value
         result[6, 3], result[7, 4] = 1., 1.
+        if self.parameter_dim == 7:
+            result[3, 5], result[4, 6] = 1., 1.
         return result
 
     def Y(self, x):
         return self.Y_Theta(x, self.Theta_hat)
 
     def Y_Theta(self, x, theta):
-        """Map a four-component parameter to uncertainty using a 5x4 Theta."""
+        """Map a four-component parameter through the metric's uncertainty family."""
         theta = np.asarray(theta)
         if theta.shape != self.theta_shape:
-            raise ValueError("Theta must be finite with shape (5,4)")
+            raise ValueError(f"Theta must be finite with shape {self.theta_shape}")
         if theta.dtype != object or all(np.isscalar(value) for value in theta.flat):
             theta = np.asarray(theta,dtype=float)
             if not np.all(np.isfinite(theta)):
-                raise ValueError("Theta must be finite with shape (5,4)")
+                raise ValueError(f"Theta must be finite with shape {self.theta_shape}")
         result = self.psi(x) @ theta
         return result if result.dtype == object else self._validate_Y_shape(result)
 
@@ -147,7 +169,7 @@ class QUADROTOR_9D(ControlAffineSystem):
         """Install an independent Theta copy for prediction, feedback and the CCM."""
         theta = np.asarray(theta, dtype=float)
         if theta.shape != self.theta_shape or not np.all(np.isfinite(theta)):
-            raise ValueError("Theta must be finite with shape (5,4)")
+            raise ValueError(f"Theta must be finite with shape {self.theta_shape}")
         self.Theta_hat = theta.copy()
 
     def true_uncertainty(self, x, t=0.):
@@ -176,7 +198,7 @@ class QUADROTOR_9D(ControlAffineSystem):
         return np.r_[self.dynamics(x, u, t), np.asarray(da).reshape(-1), drho]
 
     def _metric_parameter(self, a):
-        """Convert adaptive coordinates a(4) to the CCM's physical coordinates b(5)."""
+        """Convert a_hat(4) to the CCM's five or seven physical coefficients."""
         a = np.asarray(a, dtype=float).reshape(self.adim)
         return self.Theta_hat @ a
 

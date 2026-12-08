@@ -15,6 +15,7 @@ import numpy as np
 PACKAGE_ROOT = Path(__file__).resolve().parent
 METRICS = {
     "neural": ("NeuralCCM", "metric.npz"),
+    "neural-wind": ("NeuralCCM", "wind_metric.npz"),
     "lmi": ("LMICCM", "invariant_metric.npz"),
 }
 

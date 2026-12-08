@@ -1,53 +1,54 @@
-## Conformally Robust Adaptive Safe Control (work in progress...)
+# Conformally Robust Adaptive Safe Control
 
-9D quadrotor: [code and reference-generation guide](simulations/quadrotor_9d/README.md).
-CCM inference, offline training and saved metrics are bundled in
-[NeuralCCM](systems/quadrotor_9d/NeuralCCM/README.md) and
-[LMICCM](systems/quadrotor_9d/LMICCM/README.md).
+The 9D simulation defaults to the **tuned wind-aware Neural CCM** experiment.
+It uses seven uncertainty coefficients, a normalized adaptation-gain coefficient
+of 0.015, prescribed 1.44–2.63 m/s winds, a residual scale of 20, and a 40 s
+ascending figure-eight guide. Both adaptive cases use the same gain.
 
-```text
-CRaSafeControls-review/
-  systems/quadrotor_9d/
-    NeuralCCM/  # Neural metric runtime, training from scratch, saved NPZ
-    LMICCM/     # LMI metric runtime, optimization, saved NPZ/reference
-    ccm.py      # Select and load a bundled metric
-    ccm_conditions.py
-    verify_ccm.py
-  simulations/quadrotor_9d/
-```
-
-`systems/quadrotor_9d/ccm.py` loads the selected implementation without Torch or CVXPY.
-The repository contains all runtime code and saved metrics; no sibling folders,
-editable install or manual PYTHONPATH is needed. Shared CCM calculations are in
-`systems/quadrotor_9d/ccm_conditions.py`, so both trainers use the shared
-estimated 9D model F(x,b) = f_nominal(x) + Psi(x)b.
-
-Run from this directory. The saved CCMs are ready for simulation; see the
-[9D guide](simulations/quadrotor_9d/README.md#run) for dependencies, PowerShell
-setup, replay and a short smoke run.
+Run from this directory:
 
 ```powershell
-python simulations/quadrotor_9d/run_example.py --metric neural --output outputs/neural_run
-python simulations/quadrotor_9d/run_example.py --metric lmi --output outputs/lmi_run
-python -m systems.quadrotor_9d.verify_ccm --metric lmi --output outputs/lmi_check
+$env:OPENBLAS_NUM_THREADS = "1"
+$env:OMP_NUM_THREADS = "1"
+$env:MPLBACKEND = "Agg"
+python simulations/quadrotor_9d/run_example.py --output outputs/quad9d_run
 ```
 
-`--checkpoint path/to/metric.npz` selects a custom model instead of `--metric`.
-The default is `systems/quadrotor_9d/NeuralCCM/metrics/metric.npz`, with provenance
-stored in the NPZ. Simulation initializes Theta uniformly in a fixed box, collects
-and learns one interval at a time, and initializes CP from recent pretraining scores.
-Wind changes at observation boundaries: a B-interval excitation cycle during
-pretraining and a fixed five-interval cycle during online simulation.
-The saved CCM weights stay fixed while Theta and the adaptive parameter estimates evolve.
-The default online mission lasts 40 s. Its ascending figure eight keeps a 12 s
-horizontal lap and climbs at 0.03 m/s; extending the run does not slow the path.
-Before it starts, 64 PD-driven observation intervals (128 s) prepare Theta and CP.
+The command runs all four controller cases and is equivalent to adding
+`--preset tuned`. It loads the bundled `wind_metric.npz` and writes results to
+a new or empty output directory. Simulation dependencies are `numpy scipy
+matplotlib casadi qpsolvers quadprog`. PyTorch and CVXPY are used for offline
+training.
 
-For offline neural metric training and regression checks:
+- [9D system, workflow and commands](simulations/quadrotor_9d/README.md)
+- [Neural CCM](systems/quadrotor_9d/NeuralCCM/README.md) and
+  [LMI CCM](systems/quadrotor_9d/LMICCM/README.md)
+
+Adaptive CP scores the fitted-model residual; nonadaptive CP scores the entire
+uncertainty beyond nominal dynamics. Each mode has its own initial score window.
+The continuous estimate starts at zero and follows its adaptation law; fitted
+interval parameters are used for representation learning and CP, not state resets.
+
+A preset fixes a reproducible experiment, not a global optimum. The neural CCM is
+a finite-sample candidate with known independent C1 counterexamples. Tracking
+inputs are unbounded; numerical tracking results are not actuator certification.
+
+Use these commands to select the existing five-coefficient checkpoints. The
+generic preset uses a normalized gain coefficient of 3e-5 and a residual scale
+of 1 with the current wind profile.
 
 ```powershell
-python -m systems.quadrotor_9d.NeuralCCM.train_neural_metric --output outputs/neural_from_scratch
-python -m unittest discover -s tests -v
+python simulations/quadrotor_9d/run_example.py --preset generic --metric neural --output outputs/legacy_neural
+python simulations/quadrotor_9d/run_example.py --preset generic --metric lmi --output outputs/lmi_run
+python -m systems.quadrotor_9d.verify_ccm --metric neural-wind --output outputs/wind_metric_check
+```
+
+The LMI option uses its original metric and five-coefficient uncertainty model.
+To run it with the tuned benchmark's disturbance amplitudes, add
+`--residual-scale 20`. Results and optional archived studies are stored locally
+under `outputs/`.
+
+```powershell
+python -m unittest discover -s tests -p "test_quadrotor*.py" -v
 python -m unittest discover -s systems/quadrotor_9d/NeuralCCM/tests -v
-python -m unittest discover -s systems/quadrotor_9d/LMICCM/tests -v
 ```

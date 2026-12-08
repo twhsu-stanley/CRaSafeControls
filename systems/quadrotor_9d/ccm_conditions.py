@@ -1,7 +1,7 @@
 """CCM conditions for the 9D estimated model F(x, b) = f_nominal(x) + Psi(x)b.
 
 Neural and LMI CCMs share these dynamics and definitions of C1 and C2.
-The five physical coefficients b are held fixed when taking state derivatives.
+Physical coefficients b are held fixed when taking state derivatives.
 This estimated model is distinct from the simulated true plant with extra disturbances.
 """
 
@@ -14,16 +14,16 @@ import numpy as np
 from systems.quadrotor_9d.quadrotor_9d import QUADROTOR_9D
 
 
-@lru_cache(maxsize=1)
-def dynamics_function():
+@lru_cache(maxsize=2)
+def dynamics_function(parameter_dim=5):
     """Build a CasADi function mapping (x, b) to F, A, B, and dB_j/dx.
 
     SX represents symbolic variables before numerical values are supplied.
     Build derivative expressions once and reuse them through lru_cache.
     """
-    system = QUADROTOR_9D(SimpleNamespace(rate=.5))
+    system = QUADROTOR_9D(SimpleNamespace(rate=.5, adim=parameter_dim))
     x = ca.SX.sym("x", 9)
-    b = ca.SX.sym("b", 5)
+    b = ca.SX.sym("b", parameter_dim)
     state = np.array([x[i] for i in range(9)], dtype=object)
 
     def matrix(rows):
@@ -45,7 +45,7 @@ def model_derivatives(x, b):
     Order and shapes: F (9, 1), A (9, 9), B (9, 4), and four dB_j/dx (9, 9).
     np.asarray converts each CasADi result; it does not select particular outputs.
     """
-    return tuple(np.asarray(value) for value in dynamics_function()(x, b))
+    return tuple(np.asarray(value) for value in dynamics_function(len(b))(x, b))
 
 
 def projection(B):

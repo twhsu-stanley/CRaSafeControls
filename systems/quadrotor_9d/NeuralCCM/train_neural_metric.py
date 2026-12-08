@@ -3,7 +3,7 @@
 Data flow: settings -> fixed (x, b) samples -> W and state derivatives -> CCM
 matrices -> weighted losses -> Adam updates -> validation -> selected NPZ.
 State order is [px, py, pz, vx, vy, vz, roll, pitch, yaw]; b = Theta @ a_hat
-contains five physical coefficients. State derivatives hold b fixed.
+contains five legacy or seven wind-aware coefficients. Derivatives hold b fixed.
 
 The metric architecture and sampled losses follow NeuralCCM.zip's adaptive
 payload task. C1, projected C2, and the metric upper bound are soft penalties.
@@ -30,16 +30,17 @@ if str(REPOSITORY_ROOT) not in sys.path:
 
 from systems.quadrotor_9d.ccm_conditions import model_derivatives, projection
 from systems.quadrotor_9d.NeuralCCM.neural_metric import WEIGHT_NAMES
+from systems.quadrotor_9d.quadrotor_9d import WIND_B_LIMITS
 
 
 class MetricNetwork(nn.Module):
-    """Random 11 -> hidden -> hidden -> 81 network, compatible with the runtime NPZ."""
+    """Random network using six state features and the physical coefficients."""
 
-    def __init__(self, hidden=128, w_lb=0.03, rate=0.5):
+    def __init__(self, hidden=128, w_lb=0.03, rate=0.5, parameter_dim=5):
         """Initialize three Linear layers; no saved metric is loaded."""
         super().__init__()
         self.layers = nn.Sequential(
-            nn.Linear(11, hidden), nn.Tanh(),
+            nn.Linear(6 + parameter_dim, hidden), nn.Tanh(),
             nn.Linear(hidden, hidden), nn.Tanh(),
             nn.Linear(hidden, 81, bias=False),
         ).double()
@@ -49,7 +50,7 @@ class MetricNetwork(nn.Module):
     def forward(self, x, b):
         """Return W (N, 9, 9) and dW/dx (N, 9, 9, 9).
 
-        N is the batch size. Inputs are x (N, 9) and physical b (N, 5).
+        N is the batch size. Inputs are x (N, 9) and physical b (N, parameter_dim).
         The last derivative axis follows the nine-state order. The analytic
         chain rule remains differentiable with respect to the trainable weights.
         """
@@ -78,7 +79,7 @@ class MetricNetwork(nn.Module):
 
 
 def training_domain(args):
-    """Build x (9 entries) and b (5 entries) bounds from independent CLI settings."""
+    """Build independent state and physical-coefficient sampling bounds."""
     limits = [args.position_limit] * 3 + [args.velocity_limit] * 3
     limits += [args.tilt_limit, args.tilt_limit, args.yaw_limit]
     return dict(
@@ -92,17 +93,17 @@ def _counterexample_samples(domain, path, rng):
     point = np.asarray(
         json.loads(Path(path).read_text())["adversarial_search"]["point"], dtype=float
     )
-    # Report order: six velocity/attitude states, then five physical coefficients.
+    # Report order: six velocity/attitude states, then the physical coefficients.
     lower = np.r_[domain["x_min"][3:], domain["b_min"]]
     upper = np.r_[domain["x_max"][3:], domain["b_max"]]
     if (
-        point.shape != (11,)
+        point.shape != lower.shape
         or not np.isfinite(point).all()
         or np.any(point < lower)
         or np.any(point > upper)
     ):
-        raise ValueError("Counterexample must be a finite 11-vector inside the training domain")
-    nearby = rng.uniform(-0.04, 0.04, (128, 11)) * (upper - lower)
+        raise ValueError("Counterexample must be a finite vector inside the training domain")
+    nearby = rng.uniform(-0.04, 0.04, (128, len(lower))) * (upper - lower)
     hard_points = np.clip(point + nearby, lower, upper)
     hard_points[0] = point
     states = np.c_[np.zeros((128, 3)), hard_points[:, :6]]
@@ -113,17 +114,18 @@ def observations(domain, count, seed, boundary_samples=0, counterexamples=None):
     """Sample states/parameters and precompute model data for all training epochs.
 
     Return (x, b, F, A, B, DB, P) as CPU float64 tensors with shapes:
-    (N,9), (N,5), (N,9), (N,9,9), (N,9,4), (N,4,9,9), (N,9,5).
+    (N,9), (N,nb), (N,9), (N,9,9), (N,9,4), (N,4,9,9), (N,9,5).
     F = f_nominal + Psi b, A = dF/dx, DB[:,j] = dB_j/dx, and B.T P = 0.
     These model values do not depend on neural weights, so they are cached once.
     """
     rng = np.random.default_rng(seed)
     states = rng.uniform(domain["x_min"], domain["x_max"], (count, 9))
-    parameters = rng.uniform(domain["b_min"], domain["b_max"], (count, 5))
+    parameter_dim = len(domain["b_min"])
+    parameters = rng.uniform(domain["b_min"], domain["b_max"], (count, parameter_dim))
 
     if boundary_samples:
-        # Six state features plus five coefficients give 2**11 corner combinations.
-        corners = np.array(list(product((False, True), repeat=11)))
+        # Corners cover the six active state features and all physical coefficients.
+        corners = np.array(list(product((False, True), repeat=6 + parameter_dim)))
         corners = corners[rng.permutation(len(corners))[:boundary_samples]]
         corner_states = np.zeros((len(corners), 9))
         corner_states[:, 3:] = np.where(
@@ -309,6 +311,8 @@ def export(model, domain, output, training):
             C1="Finite sampled training and validation only; no whole-domain certificate",
             C2="Projected residual penalty, following the reference ZIP; no exact full-C2 guarantee",
         ),
+        uncertainty_model=("horizontal_wind_bias" if len(domain["b_min"]) == 7
+                           else "legacy_linear_drag"),
     )
     np.savez_compressed(output / "metric.npz", metadata=json.dumps(metadata), **arrays)
     return metadata
@@ -330,18 +334,25 @@ def parse_args(argv=None):
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--counterexamples", type=Path, default=None,
                         help="Optional past training points; disabled by default.")
-    parser.add_argument("--b-min", type=float, nargs=5, default=[-0.72, -0.72, -0.66, -0.2, -0.2])
-    parser.add_argument("--b-max", type=float, nargs=5, default=[0.72, 0.72, 0.66, 0.2, 0.2])
+    parser.add_argument("--wind-aware", action="store_true",
+                        help="Add horizontal force biases and use seven-coefficient wind bounds")
+    parser.add_argument("--b-min", type=float, nargs="+")
+    parser.add_argument("--b-max", type=float, nargs="+")
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     for name, default in DEFAULTS.items():
         parser.add_argument("--" + name.replace("_", "-"), type=type(default), default=default)
     args = parser.parse_args(argv)
+    limits = WIND_B_LIMITS if args.wind_aware else np.array([.72, .72, .66, .2, .2])
+    args.b_min = list(-limits) if args.b_min is None else args.b_min
+    args.b_max = list(limits) if args.b_max is None else args.b_max
+    if len(args.b_min) != len(limits) or len(args.b_max) != len(limits):
+        parser.error(f"The selected uncertainty model requires {len(limits)} b bounds")
 
     positive = [getattr(args, key) for key in DEFAULTS if key not in ("seed", "boundary_samples")]
     if (
         args.output.exists()
         or args.seed < 0
-        or not 0 <= args.boundary_samples <= 2048
+        or not 0 <= args.boundary_samples <= 2**(6 + len(limits))
         or not np.isfinite(positive).all()
         or min(positive) <= 0
         or args.tilt_limit >= np.pi / 2
@@ -364,7 +375,7 @@ def main(argv=None):
     torch.set_num_threads(1)
     torch.manual_seed(args.seed)
     domain = training_domain(args)
-    model = MetricNetwork(args.hidden, args.w_lb, args.rate).to(args.device)
+    model = MetricNetwork(args.hidden, args.w_lb, args.rate, len(domain["b_min"])).to(args.device)
     # Keep initial weights only to record provenance and detect an unchanged model.
     initial_arrays = weight_arrays(model)
 

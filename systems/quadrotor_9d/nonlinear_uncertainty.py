@@ -15,29 +15,37 @@ import numpy as np
 class WindEnvironment:
     """Physical scenario: inertial wind [m/s], payload coefficient and gust phase."""
 
-    wind_x: float = .08
-    wind_y: float = -.06
-    wind_z: float = .02
+    wind_x: float = 1.6
+    wind_y: float = -1.2
+    wind_z: float = .4
     payload: float = .11
     phase: float = .4
     residual_scale: float = 1.0
 
 
-# One prescribed online cycle, independent of the Theta update period B.
+# Prescribed wind in m/s: speed 1.44--2.63 m/s, independent of the Theta period B.
 ONLINE_WIND_PATTERN = np.array([
-    [.08, -.06, .02], [.12, -.03, .04], [.05, -.10, -.02],
-    [.10, -.08, .03], [.06, -.04, .00],
+    [1.6, -1.2, .4], [2.4, -.6, .8], [1., -2., -.4],
+    [2., -1.6, .6], [1.2, -.8, 0.],
 ])
 ONLINE_WIND_PATTERN.setflags(write=False)
 
 
-def pretraining_wind_pattern(period):
+def scaled_wind(values, scale=1.):
+    """Scale physical wind velocities; added gusts and model coefficients are unchanged."""
+    if not np.isfinite(scale) or scale < 0:
+        raise ValueError("Wind scale must be finite and nonnegative")
+    return np.asarray(values, dtype=float)*scale
+
+
+def pretraining_wind_pattern(period, scale=1.):
     """Return B interval winds spanning one periodic excitation cycle [m/s]."""
     if period < 1 or int(period) != period:
         raise ValueError("Wind cycle length must be a positive integer")
     phase = 2*np.pi*np.arange(period)/period
-    return np.column_stack((.15*np.sin(phase), .15*np.cos(phase),
-                            .05*np.sin(phase+np.pi/4)))
+    # Excite both horizontal axes at 3 m/s to cover the online component range.
+    return scaled_wind(np.column_stack((3.*np.sin(phase), 3.*np.cos(phase),
+                                       np.sin(phase+np.pi/4))), scale)
 
 
 @dataclass(frozen=True)

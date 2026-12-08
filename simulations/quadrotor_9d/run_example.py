@@ -24,7 +24,7 @@ if str(ROOT) not in sys.path:
 
 from systems.quadrotor_9d.ccm import METRICS, load_metric, metric_checkpoint
 from systems.quadrotor_9d.nonlinear_uncertainty import (
-    ONLINE_WIND_PATTERN, WindEnvironment, WindSchedule, pretraining_wind_pattern,
+    ONLINE_WIND_PATTERN, WindEnvironment, WindSchedule, pretraining_wind_pattern, scaled_wind,
 )
 from simulations.quadrotor_9d import learning, results
 from simulations.quadrotor_9d.simulation import run_simulation
@@ -44,10 +44,15 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     # Output location, optional observation replay and the saved CCM to evaluate.
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--preset", choices=("tuned", "generic"),
+                        help="Tuned wind-aware baseline (default without a metric override), or generic settings")
+    parser.add_argument("--cases", nargs="+", choices=tuple(arm[0] for arm in ARMS),
+                        default=[arm[0] for arm in ARMS],
+                        help="Controller cases to run; defaults to all four")
     parser.add_argument("--source", type=Path,
                         help="Saved summary.json/data_pretraining.npz using the current wind schedule")
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--metric", choices=tuple(METRICS), default="neural",
+    selection.add_argument("--metric", choices=tuple(METRICS),
                            help="Saved CCM bundled in systems/quadrotor_9d/NeuralCCM or LMICCM")
     selection.add_argument("--checkpoint", type=Path, help="Custom CCM NPZ")
     # Theta pretraining, CP score-window size and independent random seeds.
@@ -75,11 +80,16 @@ def parse_args(argv=None):
     # Online learning, continuous adaptation gains and physical disturbance size.
     parser.add_argument("--online-theta", action=argparse.BooleanOptionalAction, default=True,
                         help="Continue Theta updates after pretraining (pretraining always learns)")
-    parser.add_argument("--physical-gamma", type=float, default=3e-5)
+    parser.add_argument("--physical-gamma", type=float,
+                        help="Normalized Gamma coefficient: .015 for tuned, 3e-5 for generic")
     parser.add_argument("--payload-physical-boost", type=float, default=9.7e-4)
     parser.add_argument("--gamma-regularization", type=float, default=1e-5)
+    parser.add_argument("--gamma-scale", type=float, default=1.,
+                        help="Multiply the complete pretrained adaptation gain Gamma")
     parser.add_argument("--representation-period", type=int, default=4)
-    parser.add_argument("--residual-scale", type=float, default=1.,
+    parser.add_argument("--wind-scale", type=float, default=1.,
+                        help="Scale background wind in pretraining and control; gusts use --residual-scale")
+    parser.add_argument("--residual-scale", type=float,
                         help="Scale gusts and varying rate biases; drag/payload coefficients stay fixed")
     parser.add_argument("--rho-divergence-threshold",type=float,default=1e4)
     parser.add_argument("--quiet", action="store_true")
@@ -89,17 +99,34 @@ def parse_args(argv=None):
         u_max=np.array([20, 2, 2, 2]),
     )
     args = parser.parse_args(argv)
+    # A plain run selects the current tuned experiment. Explicit metric or
+    # checkpoint overrides retain generic defaults for archive compatibility.
+    if args.preset is None:
+        args.preset = ("tuned" if args.checkpoint is None
+                       and args.metric in (None, "neural-wind") else "generic")
+    if args.preset == "tuned":
+        if args.checkpoint is not None or args.metric not in (None, "neural-wind"):
+            parser.error("The tuned preset selects neural-wind; use --preset generic for other checkpoints")
+        args.metric = "neural-wind"
+    else:
+        args.metric = args.metric or "neural"
+    if args.physical_gamma is None:
+        args.physical_gamma = .015 if args.preset == "tuned" else 3e-5
+    if args.residual_scale is None:
+        args.residual_scale = 20. if args.preset == "tuned" else 1.
     # Reject invalid files and timing before creating experiment outputs.
     if args.checkpoint is None:
         args.checkpoint = metric_checkpoint(args.metric)
     numeric = [args.sim_time, args.dt, args.physical_gamma, args.payload_physical_boost,
                args.gamma_regularization, args.residual_scale, args.learning_rate,
-               args.rho_divergence_threshold, *args.goal, *args.initial_reference]
+               args.rho_divergence_threshold, args.wind_scale, args.gamma_scale,
+               *args.goal, *args.initial_reference]
     if (not np.all(np.isfinite(numeric)) or min(args.sim_time, args.dt,
             args.physical_gamma, args.gamma_regularization, args.residual_scale,
-            args.learning_rate, args.rho_divergence_threshold) <= 0
-            or args.payload_physical_boost < 0 or args.representation_period < 1
+            args.learning_rate, args.rho_divergence_threshold, args.gamma_scale) <= 0
+            or args.payload_physical_boost < 0 or args.representation_period < 1 or args.wind_scale < 0
             or args.mpc_horizon_steps < 2 or args.mpc_replan_steps < 1
+            or len(set(args.cases)) != len(args.cases)
             or not np.isclose(args.sim_time/args.dt, round(args.sim_time/args.dt))):
         parser.error("Times, gains, periods, scale and goal must be finite and valid")
     paths = [args.checkpoint]
@@ -146,7 +173,10 @@ def prepare_learning(config, metric):
             raise ValueError("Saved pretraining used a different metric checkpoint")
         if not np.isclose(config.residual_scale, metadata.get("residual_scale", 1.)):
             raise ValueError("Saved pretraining uses a different --residual-scale; omit --source to collect new observations")
-        for key, bound in (("theta_lower", learning.THETA_LOWER), ("theta_upper", learning.THETA_UPPER)):
+        if "wind_scale" in metadata and not np.isclose(config.wind_scale, metadata["wind_scale"]):
+            raise ValueError("Saved pretraining uses a different wind scale; omit --source to collect new observations")
+        lower, upper = learning.representation_bounds(metric.adim)
+        for key, bound in (("theta_lower", lower), ("theta_upper", upper)):
             if key in metadata and not np.array_equal(metadata[key], bound):
                 raise ValueError("Saved pretraining used a different fixed Theta box")
         config.pretrain_intervals = int(metadata["intervals"]["pretraining"])
@@ -157,7 +187,7 @@ def prepare_learning(config, metric):
         config.learning_rate = float(metadata["learning_rate"])
         config.seed = int(metadata["seeds"]["pretraining"])
         config.theta_seed = int(metadata["seeds"].get("theta", 42))
-        expected_wind = WindSchedule(pretraining_wind_pattern(config.representation_period),
+        expected_wind = WindSchedule(pretraining_wind_pattern(config.representation_period, config.wind_scale),
                                      config.interval_steps*config.dt).metadata()
         if metadata.get("pretraining_wind_schedule") != expected_wind:
             raise ValueError("Saved data use a different pretraining wind schedule; omit --source to collect new data")
@@ -166,15 +196,17 @@ def prepare_learning(config, metric):
             training = {key: data[key].copy() for key in data.files}
         print("Replaying interval-wise pretraining from saved observations...", flush=True)
         learner, _, history = learning.run_pretraining(metric, config, training)
-        metadata = dict(metadata, schema_version=4,
+        metadata = dict(metadata, schema_version=5,
                         calibration_method="rolling_pretraining_scores",
                         intervals={"pretraining":config.pretrain_intervals,
                                    "calibration_window":config.calibration_intervals},
                         seeds={"pretraining":config.seed, "theta":config.theta_seed},
                         theta_initial=history["theta"][0], theta_learned=learner.Theta.copy(),
-                        theta_initialization="uniform_fixed_box", theta_lower=learning.THETA_LOWER,
-                        theta_upper=learning.THETA_UPPER,
+                        theta_initialization="uniform_fixed_box", theta_lower=learner.Theta_lb,
+                        theta_upper=learner.Theta_ub,
                         initial_quantile=learner.Q_k,
+                        initial_quantiles={"adaptive": learner.Q_k,
+                                           "nonadaptive": learning.initial_calibration(learner, False)["quantile"]},
                         representation_updates=learner.representation_update_index,
                         theta_change_norm=float(np.linalg.norm(learner.Theta-history["theta"][0])))
     config.rate = float(metadata["controller_rate"])
@@ -190,13 +222,22 @@ def prepare_learning(config, metric):
     # Compute Gamma once from pretrained Theta; all arms use this fixed gain.
     gamma = learning.payload_boosted_gamma(theta, config.physical_gamma,
                                           config.gamma_regularization, config.payload_physical_boost)
+    gamma = config.gamma_scale * gamma
+    # Initial score windows must match the uncertainty left uncompensated in
+    # each arm. No-CP arms retain the corresponding diagnostic window as well.
+    calibrations = {key: dict(learning.initial_calibration(learner, adaptive), cp_applied=cp)
+                    for key, _, adaptive, cp in ARMS}
     results.dump_json(config.output/"calibration.json", dict(
         scores=list(learner.S_cal), quantile=learner.Q_k, delta=learner.delta, theta=theta,
+        score_kind="fitted_model_residual", arms=calibrations,
+        gamma=gamma, gamma_scale=config.gamma_scale,
         method="rolling_pretraining_scores", interval_index=learner.interval_index,
         representation_update_index=learner.representation_update_index,
         source=str(source.resolve()), source_mode="reused" if config.source else "generated",
     ))
-    print(f"Pretraining complete: CP window={len(learner.S_cal)}, Q_0={learner.Q_k:.6g}", flush=True)
+    print(f"Pretraining complete: CP window={len(learner.S_cal)}, "
+          f"adaptive Q_0={learner.Q_k:.6g}, "
+          f"nonadaptive Q_0={calibrations['cp_no_adaptation']['quantile']:.6g}", flush=True)
     return source, metadata, theta, learner, gamma
 
 
@@ -210,12 +251,15 @@ def main(argv=None):
     metric = load_metric(config.checkpoint)
     source, metadata, theta, learner, gamma = prepare_learning(config, metric)
     # The true plant has physical disturbances beyond the learned Psi(x) Theta a.
-    environment = WindEnvironment(residual_scale=config.residual_scale)
+    wind_values = scaled_wind(ONLINE_WIND_PATTERN, config.wind_scale)
+    environment = WindEnvironment(*wind_values[0], residual_scale=config.residual_scale)
     # All cases receive the same prescribed wind, changing once per observation interval.
-    plant = WindSchedule(ONLINE_WIND_PATTERN, config.interval_steps*config.dt, environment)
+    plant = WindSchedule(wind_values, config.interval_steps*config.dt, environment)
     # 3. Run each CP/adaptation combination with its own learner copy.
     histories, intervals, summaries = {}, {}, {}
     for key, label, adaptive, cp in ARMS:
+        if key not in config.cases:
+            continue
         print(f"Running {label}...", flush=True)
         data, events, outcome = run_simulation(metric, config, reference, learner, theta, gamma, adaptive, cp, plant)
         data["target"] = reference.guide(data["t"]).T  # Cost guide, not x_d.
@@ -228,7 +272,7 @@ def main(argv=None):
     # 4. Save numerical histories, provenance, scalar metrics and comparison plots.
     hashes = results.core_hashes()
     report = dict(
-        schema_version=3,
+        schema_version=4,
         method="Position cost guide; native CE-MPC; coupled live reference",
         status="completed" if all(arm["status"] == "completed" for arm in summaries.values()) else "controller_failures",
         source=str(source.resolve()), source_mode="reused" if config.source else "generated",

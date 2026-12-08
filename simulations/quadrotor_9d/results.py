@@ -74,6 +74,8 @@ def interval_diagnostics(result, events, system, interval_steps):
             fit_errors.append(np.linalg.norm(estimate-result["true_w"][k]))
     scores = np.asarray([event["score"] for event in events])
     quantiles = np.asarray([event["previous_quantile"] for event in events])
+    fit_scores = np.asarray([event.get("fitted_score", event["score"]) for event in events])
+    nominal_scores = np.asarray([event.get("total_uncertainty_score", np.nan) for event in events])
     # a_fit minimizes an interval loss; result['a'] is the live adaptive estimate.
     controller_fit = np.asarray([
         system.Y_Theta(x, theta) @ a
@@ -82,6 +84,9 @@ def interval_diagnostics(result, events, system, interval_steps):
     return {
         "a_k": a_k, "fitted_uncertainty": fitted,
         "interval_coverage": float(np.mean(scores <= quantiles)) if len(scores) else None,
+        "fitted_residual_coverage": float(np.mean(fit_scores <= quantiles)) if len(scores) else None,
+        "total_uncertainty_coverage": (float(np.mean(nominal_scores <= quantiles))
+                                       if len(scores) and np.isfinite(nominal_scores).all() else None),
         "fit_residual_rmse": float(np.sqrt(np.mean(np.square(fit_errors)))) if fit_errors else None,
         "controller_residual_rmse": float(np.sqrt(np.mean(
             np.linalg.norm(controller_fit-result["true_w"], axis=1)**2

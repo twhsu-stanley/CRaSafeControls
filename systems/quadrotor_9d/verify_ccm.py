@@ -41,7 +41,7 @@ def main(argv=None):
     rng = np.random.default_rng(args.seed)
     d = metric.domain
     x = rng.uniform(d["x_min"], d["x_max"], (args.samples, 9))
-    b = rng.uniform(d["b_min"], d["b_max"], (args.samples, 5))
+    b = rng.uniform(d["b_min"], d["b_max"], (args.samples, metric.adim))
     summary, samples = evaluate(metric, x, b)
     report = dict(checkpoint=str(args.checkpoint.resolve()),
                   checkpoint_sha256=hashlib.sha256(args.checkpoint.read_bytes()).hexdigest(),
