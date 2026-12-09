@@ -29,6 +29,11 @@ class QUADROTOR_9D(ControlAffineSystem):
         elif not isinstance(params, dict):
             raise TypeError("Parameters must be a dictionary.")
 
+        metrics_directory = Path(__file__).resolve().parent / "NeuralCCM/metrics"
+        checkpoint = metrics_directory / params.get("metric_checkpoint", "metric.npz")
+        self.metric = NeuralCCMMetric(checkpoint)
+        self.theta_shape = (self.metric.bdim, self.adim)
+
         self.Theta_hat = np.asarray(params.get("Theta_init"), dtype=float).reshape(self.theta_shape)
         if not np.all(np.isfinite(self.Theta_hat)):
             raise ValueError("Theta_init must be finite")
@@ -41,8 +46,6 @@ class QUADROTOR_9D(ControlAffineSystem):
         if self.true_uncertainty_fcn is not None and not callable(self.true_uncertainty_fcn):
             raise TypeError("true_uncertainty must be callable as w(x, t)")
 
-        checkpoint = Path(__file__).resolve().parent / "NeuralCCM/metrics/metric.npz"
-        self.metric = NeuralCCMMetric(checkpoint)
         super().__init__(params)
 
     def f(self, x):
@@ -96,27 +99,29 @@ class QUADROTOR_9D(ControlAffineSystem):
         return np.vstack(rows)
 
     def psi(self, x):
-        """Return the prescribed 9x5 feature matrix used in Y_Theta = Psi @ Theta.
+        """Return the feature matrix used in Y_Theta = Psi @ Theta.
 
         Columns represent x/y linear drag, a payload-like thrust-direction term,
-        and additive roll/pitch Euler-rate biases. These features approximate
-        the physical disturbance; they do not generate the simulated true w.
+        and additive roll/pitch Euler-rate biases. The wind-aware metric adds
+        two constant horizontal accelerations to represent wind forces at hover.
         """
         symbolic = type(x[0]).__module__.startswith("casadi")
         x = np.asarray(x, dtype=object if symbolic else float).reshape(self.xdim)
         bx, by, bz = self._thrust_direction(x)
-        result = np.zeros((self.xdim, 5),dtype=object if symbolic else float)
+        result = np.zeros((self.xdim, self.metric.bdim), dtype=object if symbolic else float)
         result[3, 0], result[4, 1] = -x[3], -x[4]
         for i,value in enumerate((bx,by,bz)):
             result[3+i,2] = -self.grav*value
         result[6, 3], result[7, 4] = 1., 1.
+        if self.metric.bdim == 7:
+            result[3, 5], result[4, 6] = 1., 1.
         return result
 
     def Y(self, x):
         return self.Y_Theta(x, self.Theta_hat)
 
     def Y_Theta(self, x, theta):
-        """Map a four-component parameter to uncertainty using a 5x4 Theta."""
+        """Map a four-component parameter to uncertainty using the selected feature model."""
         theta = np.asarray(theta)
         if theta.shape != self.theta_shape:
             raise ValueError(f"theta must have shape {self.theta_shape}")
@@ -195,7 +200,7 @@ class QUADROTOR_9D(ControlAffineSystem):
         return dxdt_ext
 
     def _metric_parameter(self, a):
-        """Convert adaptive coordinates a(4) to the CCM's physical coordinates b(5)."""
+        """Convert the four adaptive coordinates to the CCM's physical coefficients."""
         a = np.asarray(a, dtype=float).reshape(self.adim)
         return self.Theta_hat @ a
 

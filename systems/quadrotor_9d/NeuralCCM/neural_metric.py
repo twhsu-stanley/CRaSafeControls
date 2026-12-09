@@ -1,7 +1,7 @@
 """Load a trained 9D dual CCM and evaluate it using NumPy only.
 
-State order: x = [px, py, pz, vx, vy, vz, roll, pitch, yaw]. The eleven network
-features are x[3:9] and the five physical coefficients b = Theta @ a_hat.
+State order: x = [px, py, pz, vx, vy, vz, roll, pitch, yaw]. Network features
+are x[3:9] and the five or seven physical coefficients b = Theta @ a_hat.
 The fixed weights define W = M^{-1} = L.T @ L + w_lb I. The controller requests
 W, dW/dx, and dW/db through this class using the saved weights.
 """
@@ -30,8 +30,11 @@ class NeuralCCMMetric:
 
         self.parameterization = self.metadata["parameterization"]
         if self.parameterization != "physical":
-            raise ValueError("The 9D metrics use five physical coefficients Theta@a")
-        self.bdim = 5
+            raise ValueError("The 9D metrics use physical coefficients Theta @ a")
+        input_weight = self.weights[0]
+        if input_weight.ndim != 2 or input_weight.shape[1] not in (11, 13):
+            raise ValueError("Expected six state features and five or seven physical coefficients")
+        self.bdim = input_weight.shape[1] - 6
         hidden = len(self.weights[1])
         expected_shapes = (
             (hidden, 6 + self.bdim), (hidden,),
@@ -76,7 +79,7 @@ class NeuralCCMMetric:
                 raise ValueError("Training bounds must be finite and ordered")
 
     def _features(self, x, parameter):
-        """Validate inputs and return the eleven features as a hashable cache key."""
+        """Validate inputs and return the features as a hashable cache key."""
         x = np.asarray(x, dtype=float).reshape(9)
         parameter = np.asarray(parameter, dtype=float).reshape(self.bdim)
         features = np.r_[x[3:9], parameter]
@@ -86,7 +89,7 @@ class NeuralCCMMetric:
 
     @lru_cache(maxsize=128)
     def _evaluate(self, features):
-        """Return W (9, 9) and dW/dfeatures (9, 9, 11), both read-only.
+        """Return W and its feature derivatives, both read-only.
 
         Compute all feature derivatives together by the chain rule. Repeated
         controller calls at the same features reuse this bounded cache.
@@ -114,7 +117,7 @@ class NeuralCCMMetric:
         return self._evaluate(self._features(x, parameter))[0]
 
     def derivatives(self, x, parameter):
-        """Return (dW/dx, dW/db), shaped (9, 9, 9) and (9, 9, 5).
+        """Return (dW/dx, dW/db), shaped (9, 9, 9) and (9, 9, bdim).
 
         Derivative axes are last: dW_dx[i, j, k] = partial W[i, j]/partial x[k].
         Position derivatives vanish because position is not a network input.

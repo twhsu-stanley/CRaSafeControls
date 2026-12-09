@@ -61,10 +61,10 @@ def run_pretraining(system, olacp, config, plot=True):
     pretrain_config = dict(config, pretrain_phases=rng.uniform(0, 2 * np.pi, 3))
     indices = np.arange(K_pre) % B
     wind_phase = 2 * np.pi * indices / B
-    wind_x = 0.15 * np.sin(wind_phase)
-    wind_y = 0.15 * np.cos(wind_phase)
-    wind_z = 0.05 * np.sin(wind_phase + np.pi / 4)
-    schedule_values = np.vstack((wind_x, wind_y, wind_z))
+    wind_x = 3.0 * np.sin(wind_phase)
+    wind_y = 3.0 * np.cos(wind_phase)
+    wind_z = np.sin(wind_phase + np.pi / 4)
+    schedule_values = np.vstack((wind_x, wind_y, wind_z)) * config.get("wind_scale", 1.0)
     system.set_representation(olacp.Theta)
     x = config["pretrain_initial_state"].copy()
     x_hist = np.zeros((len(t_pre), system.xdim))
@@ -73,6 +73,7 @@ def run_pretraining(system, olacp, config, plot=True):
     theta_hist = np.zeros((K_pre + 1,) + olacp.Theta.shape)
     theta_hist[0] = olacp.Theta
     score_hist = np.zeros(K_pre)
+    total_uncertainty_score_hist = np.zeros(K_pre)
     prediction_error_hist = np.full(len(t_pre), np.nan)
     true_uncertainty_hist = np.full((len(t_pre), system.xdim), np.nan)
     fitted_uncertainty_hist = np.full((len(t_pre), system.xdim), np.nan)
@@ -122,6 +123,7 @@ def run_pretraining(system, olacp, config, plot=True):
         true_uncertainty_hist[interval_slice] = interval_true
         fitted_uncertainty_hist[interval_slice] = interval_fitted
         score_hist[interval_index] = score
+        total_uncertainty_score_hist[interval_index] = np.linalg.norm(interval_true, axis=1).max()
         theta_hist[interval_index + 1] = olacp.Theta
         olacp.clear_buffers()
 
@@ -142,6 +144,7 @@ def run_pretraining(system, olacp, config, plot=True):
         "a_k_hist": a_k_hist,
         "theta_hist": theta_hist,
         "score_hist": score_hist,
+        "total_uncertainty_score_hist": total_uncertainty_score_hist,
         "prediction_error_hist": prediction_error_hist,
         "true_uncertainty_hist": true_uncertainty_hist,
         "fitted_uncertainty_hist": fitted_uncertainty_hist,
@@ -263,17 +266,17 @@ def build_waypoint_cost_guide(waypoints, interval_duration, config=None):
 
 
 def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, label=None):
-    """Run one nine-state-quadrotor CRaCCM experiment"""
+    """Run one 9D experiment with a CP score window for the selected adaptation mode."""
     if bool(system.use_cp) != bool(use_cp) or bool(system.use_adaptive) != bool(use_adaptive):
         raise ValueError("The system must be constructed with the requested controller flags")
 
     K = config["K"]
     interval_duration = config["interval_duration"]
 
-    wind_x = np.array([0.08, 0.12, 0.05, 0.10, 0.06])
-    wind_y = np.array([-0.06, -0.03, -0.10, -0.08, -0.04])
-    wind_z = np.array([0.02, 0.04, -0.02, 0.03, 0.00])
-    wind_pattern = np.vstack((wind_x, wind_y, wind_z))
+    wind_x = np.array([1.6, 2.4, 1.0, 2.0, 1.2])
+    wind_y = np.array([-1.2, -0.6, -2.0, -1.6, -0.8])
+    wind_z = np.array([0.4, 0.8, -0.4, 0.6, 0.0])
+    wind_pattern = np.vstack((wind_x, wind_y, wind_z)) * config.get("wind_scale", 1.0)
     schedule_values = wind_pattern[:, np.arange(K) % wind_pattern.shape[1]]
 
     def true_uncertainty(x, t):
@@ -289,7 +292,8 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     online_olacp.Y_Theta = system.Y_Theta
     online_olacp.representation_loss_gradient = system.representation_loss_gradient
     system.set_representation(online_olacp.Theta)
-    system.cp_quantile = online_olacp.compute_quantile()
+    initial_quantile = online_olacp.compute_quantile()
+    system.cp_quantile = initial_quantile
     if np.shares_memory(system.Theta_hat, online_olacp.Theta):
         raise RuntimeError("The system and OLACP must own independent Theta arrays")
 
@@ -541,9 +545,11 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
 
         if (sample_index + 1) % I_length == 0:
             online_olacp.estimate_uncertainty(dt)
-            score = float(online_olacp.compute_score(system.a_ub, system.a_lb))
+            fitted_score = float(online_olacp.compute_score(system.a_ub, system.a_lb))
             interval_true = np.asarray(online_olacp._w_buffer, dtype=float)
             interval_fitted = np.asarray([Y_t @ online_olacp.a_k for Y_t in online_olacp._Y_buffer])
+            nominal_score = float(np.linalg.norm(interval_true, axis=1).max())
+            score = fitted_score if use_adaptive else nominal_score
             miscoverage = online_olacp.update_delta(score)
             online_olacp.append_score(score)
             representation_update = online_olacp.update_representation()
@@ -613,9 +619,12 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         "label": run_label,
         "use_cp": bool(use_cp),
         "use_adaptive": bool(use_adaptive),
+        "cp_score_kind": "fitted_model_residual" if use_adaptive else "total_uncertainty",
+        "initial_quantile": initial_quantile,
         "t": t,
         "x_hist": x_hist,
         "x_d_hist": x_d_hist,
+        "position_guide_hist": waypoint_cost_guide(t).T,
         "desired_trajectory": desired_trajectory,
         "mpc_solve_time_hist": mpc_solve_time_hist,
         "mpc_replan_hist": mpc_replan_hist,
@@ -665,7 +674,7 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     return result
 
 
-def plot_craccm_results(results, desired_trajectory=None, file_format="png"):
+def plot_craccm_results(results, desired_trajectory=None, file_format="png", *, config=None):
     """Compare each run against its reference and save figures in results as PNG or PDF."""
     if file_format not in ("png", "pdf"):
         raise ValueError('file_format must be "png" or "pdf"')
@@ -687,7 +696,7 @@ def plot_craccm_results(results, desired_trajectory=None, file_format="png"):
         if trajectory is None:
             raise ValueError(f"{label}: no desired trajectory is available")
         trajectories[label] = trajectory
-    reference = max((result for _, result in items), key=lambda result: len(result["t"]))
+    reference_label, reference = max(items, key=lambda item: len(item[1]["t"]))
     for label, result in items:
         if result is reference:
             continue
@@ -702,6 +711,19 @@ def plot_craccm_results(results, desired_trajectory=None, file_format="png"):
     color_map = {label: colors[index % len(colors)] for index, (label, _) in enumerate(items)}
     maximum_time = max(float(result["t"][-1]) for _, result in items)
     figures = []
+    reference_times = np.asarray(reference["t"])
+    waypoints = trajectories[reference_label].get("waypoints")
+    waypoint_times = trajectories[reference_label].get("waypoint_times")
+    interval_duration = config.get("interval_duration") if config is not None else None
+    if interval_duration is None and waypoint_times is not None and len(waypoint_times) > 1:
+        interval_duration = waypoint_times[1] - waypoint_times[0]
+    position_guide = reference.get("position_guide_hist")
+    if (
+        position_guide is None and waypoints is not None and interval_duration is not None
+        and config is not None and "position_guide" in config
+    ):
+        guide = build_waypoint_cost_guide(waypoints, interval_duration, config)
+        position_guide = guide(reference_times).T
     state_labels = (
         "x (m)",
         "y (m)",
@@ -716,6 +738,7 @@ def plot_craccm_results(results, desired_trajectory=None, file_format="png"):
 
     fig, ax = plt.subplots(figsize=(8, 6))
     figures.append(fig)
+    desired_histories = {}
     for label, result in items:
         x_d_hist = result.get("x_d_hist")
         if x_d_hist is None:
@@ -723,6 +746,7 @@ def plot_craccm_results(results, desired_trajectory=None, file_format="png"):
             x_d_hist = np.column_stack(
                 [np.interp(result["t"], trajectory["t_x"], state) for state in trajectory["x_d"]]
             )
+        desired_histories[label] = x_d_hist
         tracking_error = np.linalg.norm(result["x_hist"] - x_d_hist, axis=1)
         ax.plot(result["t"], tracking_error, color=color_map[label], label=label)
         if result["status"] != "completed":
@@ -766,6 +790,87 @@ def plot_craccm_results(results, desired_trajectory=None, file_format="png"):
         ax.legend(fontsize="small")
     fig.suptitle("Nine-state quadrotor controls and QP slack comparison")
     fig.set_label("quadrotor_9d_control_slack")
+
+    comparison = plt.figure(figsize=(12, 9), constrained_layout=True)
+    figures.append(comparison)
+    comparison.set_label("quadrotor_9d_comparison")
+    grid = comparison.add_gridspec(3, 2)
+    position_axes = [comparison.add_subplot(grid[i, 0]) for i in range(3)]
+    path = comparison.add_subplot(grid[0, 1], projection="3d")
+    error = comparison.add_subplot(grid[1, 1])
+    correction = comparison.add_subplot(grid[2, 1])
+    path.set(xlabel="x (m)", ylabel="y (m)", zlabel="z (m)")
+    error.set(xlabel="time (s)", ylabel=r"$\|p-p_d\|_2$ (m)")
+    correction.set(xlabel="time (s)", ylabel=r"$\|u-u_d\|_2$")
+
+    inputs, input_axes = plt.subplots(4, 1, sharex=True, figsize=(10, 8), constrained_layout=True)
+    figures.append(inputs)
+    inputs.set_label("quadrotor_9d_inputs")
+    input_labels = (
+        r"Thrust acceleration (m/s$^2$)",
+        r"Body rate $\omega_x$ (rad/s)",
+        r"Body rate $\omega_y$ (rad/s)",
+        r"Body rate $\omega_z$ (rad/s)",
+    )
+    reference_plot, reference_axes = plt.subplots(
+        3, 1, sharex=True, figsize=(10, 7), constrained_layout=True
+    )
+    figures.append(reference_plot)
+    reference_plot.set_label("quadrotor_9d_reference")
+
+    for label, result in items:
+        times = result["t"]
+        positions = result["x_hist"][:, :3]
+        desired_positions = desired_histories[label][:, :3]
+        color = color_map[label]
+        for i, (position_ax, reference_ax) in enumerate(zip(position_axes, reference_axes)):
+            position_ax.plot(times, positions[:, i], color=color, label=label)
+            reference_ax.plot(times, desired_positions[:, i], color=color, label=label)
+        path.plot(*positions.T, color=color, label=label)
+        position_error = np.linalg.norm(positions - desired_positions, axis=1)
+        control_correction = np.linalg.norm(result["u_hist"] - result["u_d_hist"], axis=1)
+        error.plot(times, position_error, color=color, label=label)
+        correction.plot(times, control_correction, color=color, label=label)
+        for i, ax in enumerate(input_axes):
+            ax.plot(times, result["u_hist"][:, i], color=color, label=label)
+
+    if position_guide is not None:
+        path.plot(*position_guide.T, "k--", label="position cost guide")
+    for i, (position_ax, reference_ax) in enumerate(zip(position_axes, reference_axes)):
+        if position_guide is not None:
+            guide_component = position_guide[:, i]
+            position_ax.plot(reference_times, guide_component, "k:", label="position cost guide")
+            reference_ax.plot(reference_times, guide_component, "k:", label="position cost guide")
+        if waypoints is not None and waypoint_times is not None:
+            reference_ax.plot(
+                waypoint_times, waypoints[:, i], "ko", markersize=3, label="waypoints"
+            )
+        for ax in (position_ax, reference_ax):
+            ax.set_ylabel(state_labels[i])
+            ax.grid(alpha=0.3)
+    for ax, input_label in zip(input_axes, input_labels):
+        ax.set_ylabel(input_label)
+        ax.grid(alpha=0.3)
+    for axes in (position_axes, reference_axes, input_axes):
+        axes[0].legend(fontsize="small", ncol=2)
+        axes[-1].set_xlabel("time (s)")
+    for ax in (error, correction):
+        ax.grid(alpha=0.3)
+
+    wind_schedule = reference.get("uncertainty_schedule_values")
+    if wind_schedule is not None and interval_duration is not None:
+        fig, ax = plt.subplots(figsize=(9, 4), constrained_layout=True)
+        figures.append(fig)
+        fig.set_label("quadrotor_9d_wind")
+        wind_schedule = np.asarray(wind_schedule)
+        wind_indices = np.floor(reference_times / interval_duration).astype(int)
+        wind_indices = np.clip(wind_indices, 0, wind_schedule.shape[1] - 1)
+        wind_history = wind_schedule[:, wind_indices]
+        for i, axis in enumerate("xyz"):
+            ax.step(reference_times, wind_history[i], where="post", label=f"wind {axis}")
+        ax.set(xlabel="time (s)", ylabel="Inertial wind (m/s)", title="Prescribed interval wind")
+        ax.grid(alpha=0.3)
+        ax.legend()
 
     for label, result in items:
         color = color_map[label]
@@ -924,10 +1029,11 @@ def main():
         "mpc_horizon": 0.8,
         "mpc_dt": 0.02,
         "mpc_replan_interval": 0.4,
-        "physical_gamma": 3e-5,
+        "physical_gamma": 0.015,
         "payload_physical_boost": 9.7e-4,
         "gamma_regularization": 1e-5,
-        "residual_scale": 1.0,
+        "wind_scale": 1.0,
+        "residual_scale": 20.0,
         "rho_divergence_threshold": 1e4,
         "geodesic_degree": 2,
         "geodesic_nodes": 4,
@@ -950,14 +1056,16 @@ def main():
     )
     config["nominal_waypoints"] = nominal_waypoints
 
-    # With a in [-1, 1]^4, this box keeps Theta @ a within the neural CCM's domain.
-    theta_ub = np.broadcast_to(np.array([.15, .15, .15, .04, .04])[:, None], (5, 4)).copy()
+    # These row limits keep Theta @ a_hat within the wind-aware metric's parameter domain.
+    theta_row_limits = np.array([0.20, 0.55, 0.15, 0.05, 0.05, 0.27, 0.65])
+    theta_ub = np.repeat(theta_row_limits[:, None], QUADROTOR_9D.adim, axis=1)
     theta_lb = -theta_ub
     theta_rng = np.random.default_rng(config["theta_seed"])
     theta_init = theta_rng.uniform(theta_lb, theta_ub)
     a_lb, a_ub = -np.ones(QUADROTOR_9D.adim), np.ones(QUADROTOR_9D.adim)
     projection_epsilon = 0.01
     base_params = {
+        "metric_checkpoint": "wind_metric.npz",
         "Theta_init": theta_init.copy(),
         "g": 9.81,
         "a_lb": a_lb,
@@ -984,6 +1092,7 @@ def main():
                     config["physical_gamma"],
                     config["gamma_regularization"],
                     config["payload_physical_boost"],
+                    config["wind_scale"],
                     config["residual_scale"],
                 ]
             )
@@ -996,6 +1105,7 @@ def main():
         )
         <= 0
         or config["payload_physical_boost"] < 0
+        or config["wind_scale"] < 0
     ):
         raise ValueError("Seeds, learning gains and disturbance scale must be valid")
     pretrain_params = dict(base_params, use_cp=False, use_adaptive=False)
@@ -1021,6 +1131,7 @@ def main():
     pretrained_theta = pretrained_olacp.Theta.copy()
     pretrained_a_k = pretrained_olacp.a_k.copy()
     pretrained_scores = np.asarray(pretrained_olacp.S_cal).copy()
+    pretrained_nominal_scores = pretraining_history["total_uncertainty_score_hist"][-N_cal:]
     pretrained_delta = float(pretrained_olacp.delta)
     # Preserve the existing gain normalization and payload-direction boost.
     gram = pretrained_theta.T @ pretrained_theta + config["gamma_regularization"] * np.eye(4)
@@ -1038,8 +1149,8 @@ def main():
     settings = (
         ("CP + adaptive", True, True),
         ("No CP + adaptive", False, True),
+        ("CP + nonadaptive", True, False),
         ("No CP + nonadaptive", False, False),
-        #("CP + nonadaptive", True, False),
     )
     results = {}
     for label, use_cp, use_adaptive in settings:
@@ -1053,6 +1164,9 @@ def main():
         run_olacp = copy.deepcopy(pretrained_olacp)
         if np.shares_memory(run_olacp.Theta, pretrained_olacp.Theta):
             raise RuntimeError(f"{label}: online and pretrained OLACP share Theta memory")
+        if not use_adaptive:
+            run_olacp.S_cal.clear()
+            run_olacp.S_cal.extend(pretrained_nominal_scores)
         results[label] = run_craccm_simulation(
             run_system, run_olacp, config, use_cp, use_adaptive, label=label
         )

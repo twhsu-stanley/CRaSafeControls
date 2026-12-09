@@ -23,4 +23,4 @@ if __name__ == "__main__":
         print(f"  Max slack: {result['metrics']['max_slack']:.2e}")
         print(f"  Status: {result['status']}")
 
-    plot_craccm_results(results, desired_trajectory, file_format="png")
+    plot_craccm_results(results, desired_trajectory, file_format="png", config=data.get("config"))
