@@ -18,7 +18,6 @@ from .NeuralCCM.neural_metric import NeuralCCMMetric
 class QUADROTOR_9D(ControlAffineSystem):
     """Nine-state quadrotor with a learned uncertainty model and neural CCM."""
 
-    theta_shape = (5, 4)
     xdim = 9
     udim = 4
     adim = 4
@@ -29,8 +28,11 @@ class QUADROTOR_9D(ControlAffineSystem):
         elif not isinstance(params, dict):
             raise TypeError("Parameters must be a dictionary.")
 
+        metric_checkpoint = params.get("metric_checkpoint")
+        if metric_checkpoint is None or not str(metric_checkpoint).strip():
+            raise ValueError("params['metric_checkpoint'] must specify a neural CCM checkpoint file")
         metrics_directory = Path(__file__).resolve().parent / "NeuralCCM/metrics"
-        checkpoint = metrics_directory / params.get("metric_checkpoint", "metric.npz")
+        checkpoint = metrics_directory / metric_checkpoint
         self.metric = NeuralCCMMetric(checkpoint)
         self.theta_shape = (self.metric.bdim, self.adim)
 
