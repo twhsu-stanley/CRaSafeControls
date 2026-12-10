@@ -18,9 +18,10 @@ from .NeuralCCM.neural_metric import NeuralCCMMetric
 class QUADROTOR_9D(ControlAffineSystem):
     """Nine-state quadrotor with a learned uncertainty model and neural CCM."""
 
+    theta_shape = (7, 4)
     xdim = 9
     udim = 4
-    adim = 4
+    adim = theta_shape[1]
 
     def __init__(self, params=None):
         if params is None:
@@ -34,12 +35,14 @@ class QUADROTOR_9D(ControlAffineSystem):
         metrics_directory = Path(__file__).resolve().parent / "NeuralCCM/metrics"
         checkpoint = metrics_directory / metric_checkpoint
         self.metric = NeuralCCMMetric(checkpoint)
-        self.theta_shape = (self.metric.bdim, self.adim)
-
-        self.Theta_hat = np.asarray(params.get("Theta_init"), dtype=float).reshape(self.theta_shape)
-        if not np.all(np.isfinite(self.Theta_hat)):
+        if self.metric.bdim != self.theta_shape[0]:
+            raise ValueError(
+                f"Metric has {self.metric.bdim} physical coefficients, expected {self.theta_shape[0]}"
+            )
+        theta_init = np.asarray(params.get("Theta_init"), dtype=float).reshape(self.theta_shape)
+        if not np.all(np.isfinite(theta_init)):
             raise ValueError("Theta_init must be finite")
-        self.Theta_hat = self.Theta_hat.copy()
+        self.Theta_hat = theta_init.copy()
 
         self.grav = float(params.get("g", 9.81))
         if self.grav != 9.81:
@@ -103,21 +106,19 @@ class QUADROTOR_9D(ControlAffineSystem):
     def psi(self, x):
         """Return the feature matrix used in Y_Theta = Psi @ Theta.
 
-        Columns represent x/y linear drag, a payload-like thrust-direction term,
-        and additive roll/pitch Euler-rate biases. The wind-aware metric adds
-        two constant horizontal accelerations to represent wind forces at hover.
+        Columns represent horizontal linear drag, a payload term along thrust,
+        roll/pitch Euler-rate biases, and horizontal acceleration biases.
         """
         symbolic = type(x[0]).__module__.startswith("casadi")
         x = np.asarray(x, dtype=object if symbolic else float).reshape(self.xdim)
         bx, by, bz = self._thrust_direction(x)
-        result = np.zeros((self.xdim, self.metric.bdim), dtype=object if symbolic else float)
-        result[3, 0], result[4, 1] = -x[3], -x[4]
+        psi_x = np.zeros((self.xdim, self.theta_shape[0]), dtype=object if symbolic else float)
+        psi_x[3, 0], psi_x[4, 1] = -x[3], -x[4]
         for i,value in enumerate((bx,by,bz)):
-            result[3+i,2] = -self.grav*value
-        result[6, 3], result[7, 4] = 1., 1.
-        if self.metric.bdim == 7:
-            result[3, 5], result[4, 6] = 1., 1.
-        return result
+            psi_x[3+i,2] = -self.grav*value
+        psi_x[6, 3], psi_x[7, 4] = 1., 1.
+        np.fill_diagonal(psi_x[3:5, 5:], 1.0)
+        return psi_x
 
     def Y(self, x):
         return self.Y_Theta(x, self.Theta_hat)
