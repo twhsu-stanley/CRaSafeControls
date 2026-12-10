@@ -106,12 +106,13 @@ def pretraining_control(x, t, config):
 
 
 def run_pretraining(system, olacp, config, plot=True):
-    """Pretrain the representation and fill the OLACP calibration window"""
+    """Pretrain the representation and collect initial OLACP calibration scores."""
     K_pre = config["K_pre"]
     B = config["B"]
     I_length = config["I_length"]
     dt = config["dt"]
     interval_duration = config["interval_duration"]
+    expected_score_count = min(len(olacp.S_cal) + K_pre, config["N_cal"])
     t_pre = np.arange(K_pre * I_length, dtype=float) * dt
 
     indices = np.arange(K_pre, dtype=float)
@@ -183,8 +184,8 @@ def run_pretraining(system, olacp, config, plot=True):
         theta_hist[interval_index + 1] = olacp.Theta
         olacp.clear_buffers()
 
-    if len(olacp.S_cal) != config["N_cal"]:
-        raise RuntimeError("Pretraining did not fill the calibration window")
+    if len(olacp.S_cal) != expected_score_count:
+        raise RuntimeError("Pretraining produced an unexpected number of calibration scores")
     if olacp._representation_intervals:
         raise RuntimeError("Pretraining left an incomplete representation block")
     if not np.allclose(system.Theta_hat, olacp.Theta):
@@ -879,7 +880,7 @@ def plot_craccm_results(results, desired_trajectory=None, file_format="png"):
     return figures
 
 
-def main():
+def main(plot=True):
     """Pretrain Algorithm 1 and compare three controllers with online waypoint references."""
     K_pre = 200
     N_cal = 80
@@ -887,11 +888,27 @@ def main():
     B = 5
     dt = 0.01
     interval_duration = 2.0
+    if not np.isfinite(dt) or dt <= 0.0:
+        raise ValueError("dt must be finite and positive")
+    if not np.isfinite(interval_duration) or interval_duration <= 0.0:
+        raise ValueError("interval_duration must be finite and positive")
     I_length = int(round(interval_duration / dt))
-    if K_pre < N_cal or K_pre % B != 0:
-        raise ValueError("K_pre must fill N_cal and contain complete representation blocks")
-    if I_length < 10 or not np.isclose(I_length * dt, interval_duration):
+
+    if not np.isclose(I_length * dt, interval_duration):
         raise ValueError("interval_duration must be an integer multiple of dt")
+    if I_length < 10:
+        raise ValueError("I_length must be at least 10")
+    if K < 1 or B < 1:
+        raise ValueError("K and B must be at least 1")
+    if N_cal < 30:
+        raise ValueError("N_cal must be at least 30")
+    if K_pre < 1 or K_pre % B != 0:
+        raise ValueError("K_pre must be a positive integer multiple of B")
+
+    acp_lr = 0.1
+    delta_target = 0.1
+    delta_init = 0.15
+    theta_seed = 42
 
     theta_lb = np.array([
         [-1.0, -1.0],
@@ -900,7 +917,7 @@ def main():
         [-0.5, -0.5]
     ]).reshape(PLANAR_QUAD.theta_shape)
     theta_ub = -theta_lb
-    theta_rng = np.random.default_rng(42)
+    theta_rng = np.random.default_rng(theta_seed)
     theta_init = theta_rng.uniform(theta_lb, theta_ub)
 
     a_lb = -1.0 * np.ones(PLANAR_QUAD.adim)
@@ -968,10 +985,10 @@ def main():
     }
     base_params = {
         "Theta_init": theta_init.copy(),
-        "l": config["length"],
-        "m": config["mass"],
-        "g": config["grav"],
-        "J": config["inertia"],
+        "l": length,
+        "m": mass,
+        "g": grav,
+        "J": inertia,
         "Gamma_ccm": 0.25 * np.eye(PLANAR_QUAD.adim),
         "a_ub": a_ub,
         "a_lb": a_lb,
@@ -986,23 +1003,22 @@ def main():
         "dt": dt,
     }
 
-    pretrain_params = dict(base_params)
-    pretrain_params.update({"use_cp": False, "use_adaptive": False})
+    pretrain_params = dict(base_params, use_cp=False, use_adaptive=False)
     pretrain_system = PLANAR_QUAD(pretrain_params)
 
-    def representation_rate(update_index):
+    def representation_lr(update_index):
         return 1e-3 * np.exp(-0.02 * update_index)
 
     olacp = OLACP(
         [],
         N_cal=N_cal,
-        acp_lr=0.1,
-        delta_target=0.1,
-        delta_init=0.15,
+        acp_lr=acp_lr,
+        delta_target=delta_target,
+        delta_init=delta_init,
         buffer_maxlen=I_length,
         Theta_init=theta_init,
         representation_period=B,
-        representation_lr=representation_rate,
+        representation_lr=representation_lr,
         Theta_lb=theta_lb,
         Theta_ub=theta_ub,
         Y_Theta=pretrain_system.Y_Theta,
@@ -1010,13 +1026,15 @@ def main():
     )
 
     pretrained_olacp, pretraining_history = run_pretraining(
-        pretrain_system, olacp, config, plot=True
+        pretrain_system, olacp, config, plot=plot
     )
-    
     pretrained_theta = pretrained_olacp.Theta.copy()
     pretrained_a_k = pretrained_olacp.a_k.copy()
     pretrained_scores = np.asarray(pretrained_olacp.S_cal).copy()
     pretrained_delta = float(pretrained_olacp.delta)
+    pretrained_interval_index = int(pretrained_olacp.interval_index)
+    pretrained_update_index = int(pretrained_olacp.representation_update_index)
+
     settings = (
         ("CP + adaptive", True, True),
         ("No CP + adaptive", False, True),
@@ -1024,26 +1042,21 @@ def main():
     )
     results = {}
     for label, use_cp, use_adaptive in settings:
-        run_params = dict(base_params)
-        run_params["Theta_init"] = pretrained_theta.copy()
-        run_params["use_cp"] = use_cp
-        run_params["use_adaptive"] = use_adaptive
+        run_params = dict(
+            base_params,
+            Theta_init=pretrained_theta.copy(),
+            use_cp=use_cp,
+            use_adaptive=use_adaptive,
+        )
         run_system = PLANAR_QUAD(run_params)
         run_olacp = copy.deepcopy(pretrained_olacp)
         if np.shares_memory(run_olacp.Theta, pretrained_olacp.Theta):
             raise RuntimeError(f"{label}: online and pretrained OLACP objects share Theta memory")
 
-        # Run the simulation and store the results
         results[label] = run_craccm_simulation(
-            run_system,
-            run_olacp,
-            config,
-            use_cp,
-            use_adaptive,
-            label=label,
+            run_system, run_olacp, config, use_cp, use_adaptive, label=label
         )
 
-    # Check if the pretrained OLACP has been mutated by any of the simulations
     if not np.array_equal(pretrained_olacp.Theta, pretrained_theta):
         raise RuntimeError("A main simulation mutated the pretrained Theta")
     if not np.array_equal(pretrained_olacp.a_k, pretrained_a_k):
@@ -1052,15 +1065,20 @@ def main():
         raise RuntimeError("A main simulation mutated the pretrained calibration set")
     if pretrained_olacp.delta != pretrained_delta:
         raise RuntimeError("A main simulation mutated the pretrained adaptive delta")
+    if pretrained_olacp.interval_index != pretrained_interval_index:
+        raise RuntimeError("A main simulation mutated the pretrained interval index")
+    if pretrained_olacp.representation_update_index != pretrained_update_index:
+        raise RuntimeError("A main simulation mutated the pretrained representation-update index")
 
-    desired_trajectories = {label: result["desired_trajectory"] for label, result in results.items()}
+    desired_trajectories = {
+        label: result["desired_trajectory"] for label, result in results.items()
+    }
 
-    # Save results to a file
     timestamp = datetime.now().strftime("%Y_%m%d_%H%M%S_%f")
     results_directory = Path(__file__).resolve().parent / "results"
     results_directory.mkdir(exist_ok=True)
     results_filename = results_directory / f"sim_planar_quad_craccm_results_{timestamp}.pkl"
-    with results_filename.open("xb") as f:
+    with results_filename.open("xb") as stream:
         pickle.dump(
             {
                 "config": config,
@@ -1068,12 +1086,12 @@ def main():
                 "desired_trajectories": desired_trajectories,
                 "results": results,
             },
-            f,
+            stream,
         )
+    print(f"Saved results to {results_filename}")
 
-    # Plot the results
-    plot_craccm_results(results, desired_trajectories)
-
+    if plot:
+        plot_craccm_results(results, desired_trajectories)
     return pretraining_history, desired_trajectories, results
 
 

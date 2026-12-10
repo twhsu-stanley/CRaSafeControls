@@ -49,12 +49,13 @@ def pretraining_control(system, x, t, config):
 
 
 def run_pretraining(system, olacp, config, plot=True):
-    """Pretrain the representation and fill the OLACP calibration window"""
+    """Pretrain the representation and collect initial OLACP calibration scores."""
     K_pre = config["K_pre"]
     B = config["B"]
     I_length = config["I_length"]
     dt = config["dt"]
     interval_duration = config["interval_duration"]
+    expected_score_count = min(len(olacp.S_cal) + K_pre, config["N_cal"])
     t_pre = np.arange(K_pre * I_length, dtype=float) * dt
 
     rng = np.random.default_rng(config["pretraining_seed"])
@@ -127,8 +128,8 @@ def run_pretraining(system, olacp, config, plot=True):
         theta_hist[interval_index + 1] = olacp.Theta
         olacp.clear_buffers()
 
-    if len(olacp.S_cal) != config["N_cal"]:
-        raise RuntimeError("Pretraining did not fill the calibration window")
+    if len(olacp.S_cal) != expected_score_count:
+        raise RuntimeError("Pretraining produced an unexpected number of calibration scores")
     if olacp._representation_intervals:
         raise RuntimeError("Pretraining left an incomplete representation block")
     if not np.allclose(system.Theta_hat, olacp.Theta):
@@ -988,7 +989,7 @@ def plot_craccm_results(results, desired_trajectory=None, file_format="png", *, 
     return figures
 
 
-def main():
+def main(plot=True):
     """Edit this setup, pretrain the uncertainty model and run the four controllers."""
     K_pre = 64
     N_cal = 32
@@ -996,7 +997,57 @@ def main():
     B = 4
     dt = 0.02
     interval_duration = 2.0
+    if not np.isfinite(dt) or dt <= 0.0:
+        raise ValueError("dt must be finite and positive")
+    if not np.isfinite(interval_duration) or interval_duration <= 0.0:
+        raise ValueError("interval_duration must be finite and positive")
     I_length = int(round(interval_duration / dt))
+
+    if not np.isclose(I_length * dt, interval_duration):
+        raise ValueError("interval_duration must be an integer multiple of dt")
+    if I_length < 10:
+        raise ValueError("I_length must be at least 10")
+    if K < 1 or B < 1:
+        raise ValueError("K and B must be at least 1")
+    if N_cal < 30:
+        raise ValueError("N_cal must be at least 30")
+    if K_pre < 1 or K_pre % B != 0:
+        raise ValueError("K_pre must be a positive integer multiple of B")
+
+    acp_lr = 0.01
+    delta_target = 0.1
+    delta_init = 0.1
+    theta_seed = 42
+    representation_lr = 1e-4
+    physical_gamma = 0.015
+    payload_physical_boost = 9.7e-4
+    gamma_regularization = 1e-5
+
+    # These row limits keep Theta @ a_hat within the wind-aware metric's parameter domain.
+    theta_row_limits = np.array([0.20, 0.55, 0.15, 0.05, 0.05, 0.27, 0.65])
+    theta_ub = np.repeat(theta_row_limits[:, None], QUADROTOR_9D.adim, axis=1)
+    theta_lb = -theta_ub
+    theta_rng = np.random.default_rng(theta_seed)
+    theta_init = theta_rng.uniform(theta_lb, theta_ub)
+
+    a_lb = -np.ones(QUADROTOR_9D.adim)
+    a_ub = np.ones(QUADROTOR_9D.adim)
+    projection_epsilon = 0.01
+    a_hat_norm_max = 0.5 * np.linalg.norm(a_ub - a_lb) + projection_epsilon
+
+    reference_initial_state = np.zeros(QUADROTOR_9D.xdim)
+    spatial_period = 12.0
+    spatial_amplitude = np.array([0.45, 0.30])
+    spatial_climb_rate = 0.03
+    waypoint_times = interval_duration * np.arange(K + 1)
+    phase = 2 * np.pi * waypoint_times / spatial_period
+    nominal_waypoints = np.column_stack(
+        (
+            spatial_amplitude[0] * np.sin(phase),
+            spatial_amplitude[1] * np.sin(2 * phase),
+            spatial_climb_rate * waypoint_times,
+        )
+    ) + reference_initial_state[:3]
 
     config = {
         "K_pre": K_pre,
@@ -1007,31 +1058,31 @@ def main():
         "interval_duration": interval_duration,
         "I_length": I_length,
         "pretraining_seed": 20260930,
-        "theta_seed": 42,
-        "representation_lr": 1e-4,
-        "acp_lr": 0.01,
-        "delta_target": 0.1,
-        "delta_init": 0.1,
+        "theta_seed": theta_seed,
+        "representation_lr": representation_lr,
+        "acp_lr": acp_lr,
+        "delta_target": delta_target,
+        "delta_init": delta_init,
         "pretrain_initial_state": np.zeros(QUADROTOR_9D.xdim),
         "pretrain_excitation_amplitude": np.array([1.2, 1.0, 0.25]),
         "pretrain_angular_frequency": np.array([0.8, 0.7, 0.31]),
         "pretrain_payload_range": (0.07, 0.15),
-        "reference_initial_state": np.zeros(QUADROTOR_9D.xdim),
+        "reference_initial_state": reference_initial_state,
         "tracking_initial_offset": np.zeros(QUADROTOR_9D.xdim),
         # Preserve the analytic guide; use "natural_cubic" for custom waypoints.
         "position_guide": "ascending_figure_eight",
-        "spatial_period": 12.0,
-        "spatial_amplitude": np.array([0.45, 0.30]),
-        "spatial_climb_rate": 0.03,
+        "spatial_period": spatial_period,
+        "spatial_amplitude": spatial_amplitude,
+        "spatial_climb_rate": spatial_climb_rate,
         "motion_planner_Q": 8 * np.eye(3),
         "motion_planner_R": 0.03 * np.eye(QUADROTOR_9D.udim),
         "motion_planner_Q_terminal": 60 * np.eye(3),
         "mpc_horizon": 0.8,
         "mpc_dt": 0.02,
         "mpc_replan_interval": 0.4,
-        "physical_gamma": 0.015,
-        "payload_physical_boost": 9.7e-4,
-        "gamma_regularization": 1e-5,
+        "physical_gamma": physical_gamma,
+        "payload_physical_boost": payload_physical_boost,
+        "gamma_regularization": gamma_regularization,
         "wind_scale": 1.0,
         "residual_scale": 20.0,
         "rho_divergence_threshold": 1e4,
@@ -1040,30 +1091,8 @@ def main():
         "use_qpsolvers": True,
         "verify_geodesic": False,
         "x_norm_divergence_threshold": 100.0,
+        "nominal_waypoints": nominal_waypoints,
     }
-    waypoint_times = interval_duration * np.arange(K + 1)
-    phase = 2 * np.pi * waypoint_times / config["spatial_period"]
-    amplitude = config["spatial_amplitude"]
-    nominal_waypoints = (
-        np.column_stack(
-            (
-                amplitude[0] * np.sin(phase),
-                amplitude[1] * np.sin(2 * phase),
-                config["spatial_climb_rate"] * waypoint_times,
-            )
-        )
-        + config["reference_initial_state"][:3]
-    )
-    config["nominal_waypoints"] = nominal_waypoints
-
-    # These row limits keep Theta @ a_hat within the wind-aware metric's parameter domain.
-    theta_row_limits = np.array([0.20, 0.55, 0.15, 0.05, 0.05, 0.27, 0.65])
-    theta_ub = np.repeat(theta_row_limits[:, None], QUADROTOR_9D.adim, axis=1)
-    theta_lb = -theta_ub
-    theta_rng = np.random.default_rng(config["theta_seed"])
-    theta_init = theta_rng.uniform(theta_lb, theta_ub)
-    a_lb, a_ub = -np.ones(QUADROTOR_9D.adim), np.ones(QUADROTOR_9D.adim)
-    projection_epsilon = 0.01
     base_params = {
         "metric_checkpoint": "wind_metric.npz",
         "Theta_init": theta_init.copy(),
@@ -1071,7 +1100,7 @@ def main():
         "a_lb": a_lb,
         "a_ub": a_ub,
         "epsilon": projection_epsilon,
-        "a_hat_norm_max": 0.5 * np.linalg.norm(a_ub - a_lb) + projection_epsilon,
+        "a_hat_norm_max": a_hat_norm_max,
         "eta_ccm": 500.0,
         "ccm_rate": 0.5,
         "weight_slack": 10000.0,
@@ -1080,72 +1109,47 @@ def main():
         "u_max": np.array([20, 2, 2, 2]),
         "dt": dt,
     }
-    if K_pre < N_cal or K_pre % B or N_cal < 30:
-        raise ValueError("K_pre must fill N_cal and contain complete representation blocks")
-    if I_length < 10 or not np.isclose(I_length * dt, interval_duration):
-        raise ValueError("interval_duration must be an integer multiple of dt")
-    if (
-        min(config["pretraining_seed"], config["theta_seed"]) < 0
-        or not np.all(
-            np.isfinite(
-                [
-                    config["physical_gamma"],
-                    config["gamma_regularization"],
-                    config["payload_physical_boost"],
-                    config["wind_scale"],
-                    config["residual_scale"],
-                ]
-            )
-        )
-        or min(
-            config["physical_gamma"],
-            config["gamma_regularization"],
-            config["representation_lr"],
-            config["residual_scale"],
-        )
-        <= 0
-        or config["payload_physical_boost"] < 0
-        or config["wind_scale"] < 0
-    ):
-        raise ValueError("Seeds, learning gains and disturbance scale must be valid")
     pretrain_params = dict(base_params, use_cp=False, use_adaptive=False)
     pretrain_system = QUADROTOR_9D(pretrain_params)
     olacp = OLACP(
         [],
-        N_cal=config["N_cal"],
-        acp_lr=config["acp_lr"],
-        delta_target=config["delta_target"],
-        delta_init=config["delta_init"],
-        buffer_maxlen=config["I_length"],
+        N_cal=N_cal,
+        acp_lr=acp_lr,
+        delta_target=delta_target,
+        delta_init=delta_init,
+        buffer_maxlen=I_length,
         Theta_init=theta_init,
+        representation_period=B,
+        representation_lr=representation_lr,
         Theta_lb=theta_lb,
         Theta_ub=theta_ub,
-        representation_period=config["B"],
-        representation_lr=config["representation_lr"],
         Y_Theta=pretrain_system.Y_Theta,
         representation_loss_gradient=pretrain_system.representation_loss_gradient,
     )
     pretrained_olacp, pretraining_history = run_pretraining(
-        pretrain_system, olacp, config, plot=True
+        pretrain_system, olacp, config, plot=plot
     )
     pretrained_theta = pretrained_olacp.Theta.copy()
     pretrained_a_k = pretrained_olacp.a_k.copy()
     pretrained_scores = np.asarray(pretrained_olacp.S_cal).copy()
-    pretrained_nominal_scores = pretraining_history["total_uncertainty_score_hist"][-N_cal:]
     pretrained_delta = float(pretrained_olacp.delta)
-    # Preserve the existing gain normalization and payload-direction boost.
-    gram = pretrained_theta.T @ pretrained_theta + config["gamma_regularization"] * np.eye(4)
-    gamma = config["physical_gamma"] * np.linalg.inv(gram)
+    pretrained_interval_index = int(pretrained_olacp.interval_index)
+    pretrained_update_index = int(pretrained_olacp.representation_update_index)
+
+    pretrained_nominal_scores = pretraining_history["total_uncertainty_score_hist"][-N_cal:]
+    gram = pretrained_theta.T @ pretrained_theta + gamma_regularization * np.eye(QUADROTOR_9D.adim)
+    gamma = physical_gamma * np.linalg.inv(gram)
     gamma = 0.5 * (gamma + gamma.T)
     np.linalg.cholesky(gamma)
     direction = pretrained_theta[2]
     norm_squared = float(direction @ direction)
     if norm_squared <= np.finfo(float).eps:
         raise ValueError("Theta has no payload direction")
-    gamma += config["payload_physical_boost"] * np.outer(direction, direction) / norm_squared**2
+    gamma += payload_physical_boost * np.outer(direction, direction) / norm_squared**2
     gamma = 0.5 * (gamma + gamma.T)
     np.linalg.cholesky(gamma)
     base_params["Gamma_ccm"] = gamma
+
     settings = (
         ("CP + adaptive", True, True),
         ("No CP + adaptive", False, True),
@@ -1163,25 +1167,31 @@ def main():
         run_system = QUADROTOR_9D(run_params)
         run_olacp = copy.deepcopy(pretrained_olacp)
         if np.shares_memory(run_olacp.Theta, pretrained_olacp.Theta):
-            raise RuntimeError(f"{label}: online and pretrained OLACP share Theta memory")
+            raise RuntimeError(f"{label}: online and pretrained OLACP objects share Theta memory")
         if not use_adaptive:
             run_olacp.S_cal.clear()
             run_olacp.S_cal.extend(pretrained_nominal_scores)
         results[label] = run_craccm_simulation(
             run_system, run_olacp, config, use_cp, use_adaptive, label=label
         )
+
     if not np.array_equal(pretrained_olacp.Theta, pretrained_theta):
-        raise RuntimeError("A controller run mutated the pretrained representation")
+        raise RuntimeError("A main simulation mutated the pretrained Theta")
     if not np.array_equal(pretrained_olacp.a_k, pretrained_a_k):
-        raise RuntimeError("A controller run mutated the pretrained interval estimate")
+        raise RuntimeError("A main simulation mutated the pretrained a_k")
     if not np.array_equal(np.asarray(pretrained_olacp.S_cal), pretrained_scores):
-        raise RuntimeError("A controller run mutated the pretrained calibration scores")
+        raise RuntimeError("A main simulation mutated the pretrained calibration set")
     if pretrained_olacp.delta != pretrained_delta:
-        raise RuntimeError("A controller run mutated the pretrained miscoverage level")
+        raise RuntimeError("A main simulation mutated the pretrained adaptive delta")
+    if pretrained_olacp.interval_index != pretrained_interval_index:
+        raise RuntimeError("A main simulation mutated the pretrained interval index")
+    if pretrained_olacp.representation_update_index != pretrained_update_index:
+        raise RuntimeError("A main simulation mutated the pretrained representation-update index")
 
     desired_trajectories = {
         label: result["desired_trajectory"] for label, result in results.items()
     }
+
     timestamp = datetime.now().strftime("%Y_%m%d_%H%M%S_%f")
     results_directory = Path(__file__).resolve().parent / "results"
     results_directory.mkdir(exist_ok=True)
@@ -1197,7 +1207,9 @@ def main():
             stream,
         )
     print(f"Saved results to {results_filename}")
-    plot_craccm_results(results, desired_trajectories)
+
+    if plot:
+        plot_craccm_results(results, desired_trajectories)
     return pretraining_history, desired_trajectories, results
 
 

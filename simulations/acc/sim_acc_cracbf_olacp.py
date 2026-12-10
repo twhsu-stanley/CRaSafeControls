@@ -18,11 +18,12 @@ from systems.acc.acc import ACC
 
 
 def run_pretraining(system, olacp, config, plot=True):
-    """Pre-train the shared representation and fill the calibration dataset using OLACP"""
+    """Pretrain the representation and collect initial OLACP calibration scores."""
     K_pre = config["K_pre"]
     I_length = config["I_length"]
     dt = config["dt"]
     interval_duration = config["interval_duration"]
+    expected_score_count = min(len(olacp.S_cal) + K_pre, config["N_cal"])
     mass = config["mass"]
     beta_1 = config["beta_1"]
     beta_2 = config["beta_2"]
@@ -136,8 +137,8 @@ def run_pretraining(system, olacp, config, plot=True):
             theta_hist[interval_index + 1] = olacp.Theta
             olacp.clear_buffers()
 
-    if len(olacp.S_cal) != config["N_cal"]:
-        raise RuntimeError("Pretraining did not fill the calibration window")
+    if len(olacp.S_cal) != expected_score_count:
+        raise RuntimeError("Pretraining produced an unexpected number of calibration scores")
     if any(len(buffer) != 0 for buffer in (
         olacp._x_buffer,
         olacp._xdot_buffer,
@@ -941,13 +942,27 @@ def main(plot=False):
     B = 4
     dt = 0.01
     interval_duration = 2.0
+    if not np.isfinite(dt) or dt <= 0.0:
+        raise ValueError("dt must be finite and positive")
+    if not np.isfinite(interval_duration) or interval_duration <= 0.0:
+        raise ValueError("interval_duration must be finite and positive")
     I_length = int(round(interval_duration / dt))
-    if K_pre < N_cal:
-        raise ValueError("K_pre must be at least as large as N_cal")
-    if K_pre % B != 0:
-        raise ValueError("K_pre must be an integer multiple of B")
-    if I_length < 10 or not np.isclose(I_length * dt, interval_duration):
+
+    if not np.isclose(I_length * dt, interval_duration):
         raise ValueError("interval_duration must be an integer multiple of dt")
+    if I_length < 10:
+        raise ValueError("I_length must be at least 10")
+    if K < 1 or B < 1:
+        raise ValueError("K and B must be at least 1")
+    if N_cal < 30:
+        raise ValueError("N_cal must be at least 30")
+    if K_pre < 1 or K_pre % B != 0:
+        raise ValueError("K_pre must be a positive integer multiple of B")
+
+    acp_lr = 0.02
+    delta_target = 0.1
+    delta_init = 0.1
+    theta_seed = 11
 
     mass = 1000.0
     gravity = 9.81
@@ -969,10 +984,8 @@ def main(plot=False):
     theta_scale = 1.0 / psi_reference
     theta_lb = -1.0 * theta_scale[:, None] * np.ones((1, 3))
     theta_ub = 1.0 * theta_scale[:, None] * np.ones((1, 3))
-    theta_rng = np.random.default_rng(11)
-    theta_init = theta_rng.uniform(
-        -theta_scale[:, None], theta_scale[:, None], size=ACC.theta_shape
-    )
+    theta_rng = np.random.default_rng(theta_seed)
+    theta_init = theta_rng.uniform(theta_lb, theta_ub)
 
     a_lb = np.array([-0.1, -0.1, -0.1, -0.42])
     a_ub = np.array([0.1, 0.1, 0.1, 0.42])
@@ -1014,7 +1027,7 @@ def main(plot=False):
         "pretrain_velocity_gain": 1.6,
         "rho_divergence_threshold": 1e6,
     }
-    base_acc_params = {
+    base_params = {
         "Theta_init": theta_init.copy(),
         "true_uncertainty": lambda x, t: np.zeros(ACC.xdim),
         "m": mass,
@@ -1037,25 +1050,22 @@ def main(plot=False):
         "dt": dt,
     }
 
-    pretrain_params = dict(base_acc_params)
-    pretrain_params.update({"use_cp": True, "use_adaptive": True})
+    pretrain_params = dict(base_params, use_cp=True, use_adaptive=True)
     pretrain_system = ACC(pretrain_params)
-    representation_rate = (
-        lambda update_index: 0.1
-        / (B * I_length)
-        / psi_reference[:, None]
-        / np.sqrt(update_index)
-    )
+
+    def representation_lr(update_index):
+        return 0.1 / (B * I_length) / psi_reference[:, None] / np.sqrt(update_index)
+
     olacp = OLACP(
         [],
         N_cal=N_cal,
-        acp_lr=0.02,
-        delta_target=0.1,
-        delta_init=0.1,
+        acp_lr=acp_lr,
+        delta_target=delta_target,
+        delta_init=delta_init,
         buffer_maxlen=I_length,
         Theta_init=theta_init,
         representation_period=B,
-        representation_lr=representation_rate,
+        representation_lr=representation_lr,
         Theta_lb=theta_lb,
         Theta_ub=theta_ub,
         Y_Theta=pretrain_system.Y_Theta,
@@ -1078,22 +1088,18 @@ def main(plot=False):
     )
     results = {}
     for label, use_cp, use_adaptive in settings:
-        run_params = dict(base_acc_params)
-        run_params["Theta_init"] = pretrained_theta.copy()
-        run_params["use_cp"] = use_cp
-        run_params["use_adaptive"] = use_adaptive
+        run_params = dict(
+            base_params,
+            Theta_init=pretrained_theta.copy(),
+            use_cp=use_cp,
+            use_adaptive=use_adaptive,
+        )
         run_system = ACC(run_params)
         run_olacp = copy.deepcopy(pretrained_olacp)
         if np.shares_memory(run_olacp.Theta, pretrained_olacp.Theta):
             raise RuntimeError(f"{label}: online and pretrained OLACP objects share Theta memory")
         results[label] = run_cracbf_simulation(
-            run_system,
-            run_olacp,
-            config,
-            use_cp,
-            use_adaptive,
-            plot=False,
-            label=label,
+            run_system, run_olacp, config, use_cp, use_adaptive, label=label
         )
 
     if not np.array_equal(pretrained_olacp.Theta, pretrained_theta):
@@ -1119,7 +1125,7 @@ def main(plot=False):
                 "config": config,
                 # Omit the runtime-only uncertainty lambda, which pickle cannot serialize.
                 "base_params": {
-                    key: value for key, value in base_acc_params.items() if key != "true_uncertainty"
+                    key: value for key, value in base_params.items() if key != "true_uncertainty"
                 },
                 "pretraining_history": pretraining_history,
                 "results": results,

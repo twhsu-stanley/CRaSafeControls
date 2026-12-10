@@ -49,8 +49,8 @@ class OLACP:
     ):
         if N_cal < 30:
             raise ValueError("N_cal must be at least 30")
-        if acp_lr <= 0.0:
-            raise ValueError("acp_lr must be positive")
+        if not np.isfinite(acp_lr) or acp_lr <= 0.0:
+            raise ValueError("acp_lr must be finite and positive")
         if delta_target >= 1.0 or delta_target <= 0.0:
             raise ValueError("delta_target must be in (0,1)")
         if delta_init >= 1.0 or delta_init <= 0.0:

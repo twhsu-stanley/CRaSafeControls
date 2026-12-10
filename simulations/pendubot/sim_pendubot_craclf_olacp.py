@@ -19,11 +19,12 @@ from systems.pendubot.pendubot import Pendubot
 
 
 def run_pretraining(system, olacp, config, plot=True):
-    """Pre-train the shared representation and fill the calibration dataset using OLACP"""
+    """Pretrain the representation and collect initial OLACP calibration scores."""
     K_pre = config["K_pre"]
     I_length = config["I_length"]
     dt = config["dt"]
     interval_duration = config["interval_duration"]
+    expected_score_count = min(len(olacp.S_cal) + K_pre, config["N_cal"])
     t_pre = np.arange(K_pre * I_length, dtype=float) * dt
 
     wind_indices = np.arange(K_pre)
@@ -107,8 +108,8 @@ def run_pretraining(system, olacp, config, plot=True):
         theta_hist[interval_index + 1] = olacp.Theta
         olacp.clear_buffers()
 
-    if len(olacp.S_cal) != config["N_cal"]:
-        raise RuntimeError("Pretraining did not fill the calibration window")
+    if len(olacp.S_cal) != expected_score_count:
+        raise RuntimeError("Pretraining produced an unexpected number of calibration scores")
     if olacp._representation_intervals:
         raise RuntimeError("Pretraining left an incomplete representation block")
     if not np.allclose(system.Theta_hat, olacp.Theta):
@@ -713,15 +714,27 @@ def main(plot=False):
     B = 5
     dt = 0.01
     interval_duration = 2.0
+    if not np.isfinite(dt) or dt <= 0.0:
+        raise ValueError("dt must be finite and positive")
+    if not np.isfinite(interval_duration) or interval_duration <= 0.0:
+        raise ValueError("interval_duration must be finite and positive")
     I_length = int(round(interval_duration / dt))
-    if K_pre < N_cal:
-        raise ValueError("K_pre must be at least as large as N_cal")
-    if K_pre % B != 0:
-        raise ValueError("K_pre must be an integer multiple of B")
-    if I_length < 10 or not np.isclose(I_length * dt, interval_duration):
+
+    if not np.isclose(I_length * dt, interval_duration):
         raise ValueError("interval_duration must be an integer multiple of dt")
-    if interval_duration < 2.0:
-        raise ValueError("interval_duration must be at least 2.0 seconds")
+    if I_length < 10:
+        raise ValueError("I_length must be at least 10")
+    if K < 1 or B < 1:
+        raise ValueError("K and B must be at least 1")
+    if N_cal < 30:
+        raise ValueError("N_cal must be at least 30")
+    if K_pre < 1 or K_pre % B != 0:
+        raise ValueError("K_pre must be a positive integer multiple of B")
+
+    acp_lr = 0.02
+    delta_target = 0.1
+    delta_init = 0.1
+    theta_seed = 11
 
     m1 = 1.0
     m2 = 2.0
@@ -732,7 +745,7 @@ def main(plot=False):
     
     theta_lb = -10.0 * np.ones(Pendubot.theta_shape)
     theta_ub = 10.0 * np.ones(Pendubot.theta_shape)
-    theta_rng = np.random.default_rng(11)
+    theta_rng = np.random.default_rng(theta_seed)
     theta_init = theta_rng.uniform(theta_lb, theta_ub)
 
     a_lb = -1.5 * np.ones(Pendubot.adim)
@@ -759,7 +772,7 @@ def main(plot=False):
         "x_norm_divergence_threshold": 5.0,
         "rho_divergence_threshold": 1e6,
     }
-    base_pendubot_params = {
+    base_params = {
         "m1": m1,
         "m2": m2,
         "L1": L1,
@@ -791,22 +804,22 @@ def main(plot=False):
         "dt": dt,
     }
 
-    pretrain_params = dict(base_pendubot_params)
-    pretrain_params.update({"use_cp": False, "use_adaptive": False})
+    pretrain_params = dict(base_params, use_cp=False, use_adaptive=False)
     pretrain_system = Pendubot(pretrain_params)
-    def representation_rate(update_index):
+
+    def representation_lr(update_index):
         return 1e-2 / np.sqrt(update_index)
 
     olacp = OLACP(
         [],
         N_cal=N_cal,
-        acp_lr=0.02,
-        delta_target=0.1,
-        delta_init=0.1,
+        acp_lr=acp_lr,
+        delta_target=delta_target,
+        delta_init=delta_init,
         buffer_maxlen=I_length,
         Theta_init=theta_init,
         representation_period=B,
-        representation_lr=representation_rate,
+        representation_lr=representation_lr,
         Theta_lb=theta_lb,
         Theta_ub=theta_ub,
         Y_Theta=pretrain_system.Y_Theta,
@@ -829,22 +842,18 @@ def main(plot=False):
     )
     results = {}
     for label, use_cp, use_adaptive in settings:
-        run_params = dict(base_pendubot_params)
-        run_params["Theta_init"] = pretrained_theta.copy()
-        run_params["use_cp"] = use_cp
-        run_params["use_adaptive"] = use_adaptive
+        run_params = dict(
+            base_params,
+            Theta_init=pretrained_theta.copy(),
+            use_cp=use_cp,
+            use_adaptive=use_adaptive,
+        )
         run_system = Pendubot(run_params)
         run_olacp = copy.deepcopy(pretrained_olacp)
         if np.shares_memory(run_olacp.Theta, pretrained_olacp.Theta):
             raise RuntimeError(f"{label}: online and pretrained OLACP objects share Theta memory")
         results[label] = run_craclf_simulation(
-            run_system,
-            run_olacp,
-            config,
-            use_cp,
-            use_adaptive,
-            plot=False,
-            label=label,
+            run_system, run_olacp, config, use_cp, use_adaptive, label=label
         )
 
     if not np.array_equal(pretrained_olacp.Theta, pretrained_theta):
@@ -868,7 +877,7 @@ def main(plot=False):
         pickle.dump(
             {
                 "config": config,
-                "base_params": base_pendubot_params,
+                "base_params": base_params,
                 "pretraining_history": pretraining_history,
                 "results": results,
             },
