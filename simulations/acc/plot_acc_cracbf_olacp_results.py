@@ -11,7 +11,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")
 from systems.acc.acc import ACC
 
 
-def plot_cracbf_results(results, file_format="png"):
+def plot_cracbf_results(results, file_format="png", *, config=None):
     """Compare results and save figures in this example's results folder as PNG or PDF."""
     if file_format not in ("png", "pdf"):
         raise ValueError('file_format must be "png" or "pdf"')
@@ -144,8 +144,8 @@ def plot_cracbf_results(results, file_format="png"):
             ax.set_xlim(0.0, maximum_time)
             ax.grid(True)
         axs[0].legend()
-    fig.suptitle("Algorithm 1 comparison")
-    fig.set_label("acc_olacp")
+    fig.suptitle("ACP diagnostics")
+    fig.set_label("acc_acp_diagnostics")
 
     fig = plt.figure(figsize=(7 * setting_columns, 6 * setting_rows), constrained_layout=True)
     figures.append(fig)
@@ -235,5 +235,5 @@ if __name__ == "__main__":
         data = pickle.load(stream)
         results = data["results"]
 
-    plot_cracbf_results(results, file_format="png")
+    plot_cracbf_results(results, file_format="png", config=data.get("config"))
     plt.show()

@@ -133,8 +133,8 @@ def plot_craccm_results(
     adaptation_panels = adaptation_fig.subfigures(setting_rows, setting_columns, squeeze=False)
 
     olacp_fig = plt.figure(figsize=(7 * setting_columns, 5 * setting_rows), constrained_layout=True)
-    olacp_fig.suptitle("Algorithm 1 comparison")
-    olacp_fig.set_label("planar_quad_olacp")
+    olacp_fig.suptitle("ACP diagnostics")
+    olacp_fig.set_label("planar_quad_acp_diagnostics")
     olacp_panels = olacp_fig.subfigures(setting_rows, setting_columns, squeeze=False)
     figures.extend((trajectory_fig, adaptation_fig, olacp_fig))
 

@@ -11,7 +11,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")
 from systems.pendubot.pendubot import Pendubot
 
 
-def plot_craclf_results(results, file_format="png"):
+def plot_craclf_results(results, file_format="png", *, config=None):
     """Compare results and plot the longest recorded wind history.
 
     Save figures in this example's results folder as PNG (default) or PDF.
@@ -179,8 +179,8 @@ def plot_craclf_results(results, file_format="png"):
             ax.set_xlim(0.0, result_end_time)
             ax.grid(True)
             ax.legend()
-    fig.suptitle("Algorithm 1 comparison")
-    fig.set_label("pendubot_olacp")
+    fig.suptitle("ACP diagnostics")
+    fig.set_label("pendubot_acp_diagnostics")
 
     fig, ax = plt.subplots(figsize=(8, 4))
     figures.append(fig)
@@ -225,4 +225,4 @@ if __name__ == "__main__":
         data = pickle.load(stream)
         results = data["results"]
 
-    plot_craclf_results(results, file_format="png")
+    plot_craclf_results(results, file_format="png", config=data.get("config"))
