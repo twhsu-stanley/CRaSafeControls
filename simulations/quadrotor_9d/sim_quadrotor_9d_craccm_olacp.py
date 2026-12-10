@@ -302,7 +302,9 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     dt = config["dt"]
     t_full = np.arange(K * I_length, dtype=float) * dt
     t_hist = np.arange(len(t_full) + 1, dtype=float) * dt
-    run_label = label or f"CP={bool(use_cp)}, adaptive={bool(use_adaptive)}"
+    run_label = label or (
+        f"{'ACP' if use_cp else 'No ACP'} + {'adaptive' if use_adaptive else 'non-adaptive'}"
+    )
     waypoints = np.asarray(config["nominal_waypoints"], dtype=float)
     if waypoints.shape != (K + 1, 3) or not np.all(np.isfinite(waypoints)):
         raise ValueError(f"nominal_waypoints must be finite with shape {(K + 1, 3)}")
@@ -549,8 +551,8 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
             fitted_score = float(online_olacp.compute_score(system.a_ub, system.a_lb))
             interval_true = np.asarray(online_olacp._w_buffer, dtype=float)
             interval_fitted = np.asarray([Y_t @ online_olacp.a_k for Y_t in online_olacp._Y_buffer])
-            nominal_score = float(np.linalg.norm(interval_true, axis=1).max())
-            score = fitted_score if use_adaptive else nominal_score
+            total_score = float(np.linalg.norm(interval_true, axis=1).max())
+            score = fitted_score if use_adaptive else total_score
             miscoverage = online_olacp.update_delta(score)
             online_olacp.append_score(score)
             representation_update = online_olacp.update_representation()
@@ -995,7 +997,7 @@ def main(plot=True):
     N_cal = 32
     K = 20
     B = 4
-    dt = 0.02
+    dt = 0.01
     interval_duration = 2.0
     if not np.isfinite(dt) or dt <= 0.0:
         raise ValueError("dt must be finite and positive")
@@ -1136,7 +1138,7 @@ def main(plot=True):
     pretrained_interval_index = int(pretrained_olacp.interval_index)
     pretrained_update_index = int(pretrained_olacp.representation_update_index)
 
-    pretrained_nominal_scores = pretraining_history["total_uncertainty_score_hist"][-N_cal:]
+    pretrained_total_scores = pretraining_history["total_uncertainty_score_hist"][-N_cal:]
     gram = pretrained_theta.T @ pretrained_theta + gamma_regularization * np.eye(QUADROTOR_9D.adim)
     gamma = physical_gamma * np.linalg.inv(gram)
     gamma = 0.5 * (gamma + gamma.T)
@@ -1151,10 +1153,10 @@ def main(plot=True):
     base_params["Gamma_ccm"] = gamma
 
     settings = (
-        ("CP + adaptive", True, True),
-        ("No CP + adaptive", False, True),
-        ("CP + nonadaptive", True, False),
-        ("No CP + nonadaptive", False, False),
+        ("ACP + adaptive", True, True),
+        ("No ACP + adaptive", False, True),
+        ("ACP + non-adaptive", True, False),
+        ("No ACP + non-adaptive", False, False),
     )
     results = {}
     for label, use_cp, use_adaptive in settings:
@@ -1170,7 +1172,7 @@ def main(plot=True):
             raise RuntimeError(f"{label}: online and pretrained OLACP objects share Theta memory")
         if not use_adaptive:
             run_olacp.S_cal.clear()
-            run_olacp.S_cal.extend(pretrained_nominal_scores)
+            run_olacp.S_cal.extend(pretrained_total_scores)
         results[label] = run_craccm_simulation(
             run_system, run_olacp, config, use_cp, use_adaptive, label=label
         )

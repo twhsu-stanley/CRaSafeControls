@@ -83,6 +83,7 @@ def run_pretraining(system, olacp, config, plot=True):
     theta_hist = np.zeros((K_pre + 1,) + olacp.Theta.shape)
     theta_hist[0] = olacp.Theta
     score_hist = np.zeros(K_pre)
+    total_uncertainty_score_hist = np.zeros(K_pre)
     prediction_error_hist = np.full(len(t_pre), np.nan)
     true_uncertainty_hist = np.full((len(t_pre), system.xdim), np.nan)
     fitted_uncertainty_hist = np.full((len(t_pre), system.xdim), np.nan)
@@ -134,6 +135,9 @@ def run_pretraining(system, olacp, config, plot=True):
             true_uncertainty_hist[interval_slice] = interval_true
             fitted_uncertainty_hist[interval_slice] = interval_fitted
             score_hist[interval_index] = score
+            total_uncertainty_score_hist[interval_index] = np.linalg.norm(
+                interval_true, axis=1
+            ).max()
             theta_hist[interval_index + 1] = olacp.Theta
             olacp.clear_buffers()
 
@@ -176,6 +180,7 @@ def run_pretraining(system, olacp, config, plot=True):
         "a_k_hist": a_k_hist,
         "theta_hist": theta_hist,
         "score_hist": score_hist,
+        "total_uncertainty_score_hist": total_uncertainty_score_hist,
         "prediction_error_hist": prediction_error_hist,
         "true_uncertainty_hist": true_uncertainty_hist,
         "fitted_uncertainty_hist": fitted_uncertainty_hist,
@@ -261,7 +266,9 @@ def run_cracbf_simulation(
     gamma_cbf_inv = config["Gamma_cbf_inv"]
     t_full = np.arange(K * I_length, dtype=float) * dt
     t_hist = t_full.copy()
-    run_label = label or f"CP={bool(use_cp)}, adaptive={bool(use_adaptive)}"
+    run_label = label or (
+        f"{'ACP' if use_cp else 'No ACP'} + {'adaptive' if use_adaptive else 'non-adaptive'}"
+    )
     rho_divergence_threshold = config["rho_divergence_threshold"]
     if not np.isfinite(rho_divergence_threshold) or rho_divergence_threshold <= 0.0:
         raise ValueError("rho_divergence_threshold must be finite and positive")
@@ -414,6 +421,12 @@ def run_cracbf_simulation(
         try:
             u = system.ctrl_cracbf(x, a_hat, u_ref, rho)
         except ValueError as error:
+            if use_cp and not use_adaptive and str(error) == "solve_qp returns None":
+                status = "qp_failure"
+                failure_reason = "qp_no_solution"
+                failure_time = float(t)
+                failure_rho = rho
+                break
             raise RuntimeError(
                 f"{run_label}: CRaCBF QP failed at t={t:.3f}, x={x}, a_hat={a_hat}, rho={rho:.3e}"
             ) from error
@@ -472,10 +485,12 @@ def run_cracbf_simulation(
 
         if (sample_index + 1) % I_length == 0:
             online_olacp.estimate_uncertainty(dt)
-            score = float(online_olacp.compute_score(system.a_ub, system.a_lb))
+            fitted_score = float(online_olacp.compute_score(system.a_ub, system.a_lb))
             interval_true = np.asarray(online_olacp._w_buffer, dtype=float)
             interval_fitted = np.asarray([Y_t @ online_olacp.a_k for Y_t in online_olacp._Y_buffer])
             interval_error = np.sum((interval_fitted - interval_true) ** 2, axis=1)
+            total_score = float(np.linalg.norm(interval_true, axis=1).max())
+            score = fitted_score if use_adaptive else total_score
             miscoverage = int(online_olacp.update_delta(score))
             online_olacp.append_score(score)
             representation_update = online_olacp.update_representation()
@@ -510,9 +525,7 @@ def run_cracbf_simulation(
                 f"delta_next={online_olacp.delta:.3f}, miscoverage={miscoverage}"
             )
 
-    termination_index = safety_violation_index
-    if status == "diverged":
-        termination_index = last_sample_index
+    termination_index = last_sample_index if status != "completed" else None
     if termination_index is not None:
         if status == "diverged":
             partial_start = max(termination_index - 1, 0) // I_length * I_length
@@ -588,8 +601,9 @@ def run_cracbf_simulation(
     safety_violated = safety_violation_index is not None
 
     expected_control_mask = np.ones(len(t), dtype=bool)
-    if safety_violated:
+    if safety_violated or status == "qp_failure":
         expected_control_mask[-1] = False
+    if safety_violated:
         if h_hist[-1] >= 0.0 or np.any(h_hist[:-1] < 0.0):
             raise RuntimeError(f"{run_label}: inconsistent safety-termination index")
     elif status == "completed" and (
@@ -608,10 +622,10 @@ def run_cracbf_simulation(
         raise RuntimeError(f"{run_label}: CRaCBF parameter projection was violated")
     if status == "completed":
         expected_intervals = K
-    elif safety_violated:
-        expected_intervals = safety_violation_index // I_length
-    else:
+    elif status == "diverged":
         expected_intervals = max(last_sample_index - 1, 0) // I_length
+    else:
+        expected_intervals = last_sample_index // I_length
     if len(score_hist) != expected_intervals:
         raise RuntimeError(f"{run_label}: unexpected number of completed Algorithm 1 intervals")
     if not np.allclose(system.Theta_hat, online_olacp.Theta):
@@ -638,9 +652,12 @@ def run_cracbf_simulation(
             raise RuntimeError(f"{run_label}: the tightened CRaCBF set was violated")
 
     true_a4_hist = (lead_velocity_hist - nominal_lead_velocity) / lead_velocity_scale
-    safety_status = (
-        f"terminated at h={h_hist[-1]:.3e}" if safety_violated else "safety maintained"
-    )
+    if safety_violated:
+        safety_status = f"terminated at h={h_hist[-1]:.3e}"
+    elif status == "qp_failure":
+        safety_status = f"QP returned no solution at t={failure_time:.3f} s"
+    else:
+        safety_status = "safety maintained"
     activation_text = (
         f"active at t={activation_time:.3f} s"
         if activation_time is not None
@@ -741,7 +758,7 @@ def plot_cracbf_results(results, file_format="png"):
         t = result["t"]
         axs[0].plot(t, result["x_hist"][:, 1], color=color, label=f"ego: {label}")
         axs[1].plot(t, result["x_hist"][:, 2], color=color, label=label)
-        if result["safety_violated"]:
+        if result["safety_violated"] or result.get("status") == "qp_failure":
             axs[0].plot(t[-1], result["x_hist"][-1, 1], "x", color=color, markersize=9)
             axs[1].plot(t[-1], result["x_hist"][-1, 2], "x", color=color, markersize=9)
     axs[0].set_ylabel("velocity (m/s)")
@@ -788,7 +805,7 @@ def plot_cracbf_results(results, file_format="png"):
         axs[2].plot(
             t, result["z_b_bound_hist"], color=color, linestyle="--", label=f"bound: {label}"
         )
-        if result["safety_violated"]:
+        if result["safety_violated"] or result.get("status") == "qp_failure":
             axs[0].plot(t[-1], result["h_hist"][-1], "x", color=color, markersize=10)
     axs[0].axhline(0.0, color="r", linestyle="--")
     axs[1].axhline(0.0, color="r", linestyle="--")
@@ -959,7 +976,7 @@ def main(plot=False):
     if K_pre < 1 or K_pre % B != 0:
         raise ValueError("K_pre must be a positive integer multiple of B")
 
-    acp_lr = 0.02
+    acp_lr = 0.01
     delta_target = 0.1
     delta_init = 0.1
     theta_seed = 11
@@ -1001,6 +1018,9 @@ def main(plot=False):
         "dt": dt,
         "interval_duration": interval_duration,
         "I_length": I_length,
+        "acp_lr": acp_lr,
+        "delta_target": delta_target,
+        "delta_init": delta_init,
         "mass": mass,
         "gravity": gravity,
         "beta_1": beta_1,
@@ -1081,10 +1101,12 @@ def main(plot=False):
     pretrained_interval_index = int(pretrained_olacp.interval_index)
     pretrained_update_index = int(pretrained_olacp.representation_update_index)
 
+    pretrained_total_scores = pretraining_history["total_uncertainty_score_hist"][-N_cal:]
     settings = (
-        ("CP + adaptive", True, True),
-        ("No CP + adaptive", False, True),
-        ("No CP + nonadaptive", False, False),
+        ("ACP + adaptive", True, True),
+        ("No ACP + adaptive", False, True),
+        ("ACP + non-adaptive", True, False),
+        ("No ACP + non-adaptive", False, False),
     )
     results = {}
     for label, use_cp, use_adaptive in settings:
@@ -1098,6 +1120,9 @@ def main(plot=False):
         run_olacp = copy.deepcopy(pretrained_olacp)
         if np.shares_memory(run_olacp.Theta, pretrained_olacp.Theta):
             raise RuntimeError(f"{label}: online and pretrained OLACP objects share Theta memory")
+        if not use_adaptive:
+            run_olacp.S_cal.clear()
+            run_olacp.S_cal.extend(pretrained_total_scores)
         results[label] = run_cracbf_simulation(
             run_system, run_olacp, config, use_cp, use_adaptive, label=label
         )
@@ -1135,10 +1160,10 @@ def main(plot=False):
         )
     print(f"Saved results to {results_filename}")
 
-    if results["CP + adaptive"]["safety_violated"]:
-        raise RuntimeError("The CP + adaptive run unexpectedly violated safety")
-    if not results["No CP + nonadaptive"]["safety_violated"]:
-        raise RuntimeError("The no-CP nonadaptive run unexpectedly maintained safety")
+    if results["ACP + adaptive"]["safety_violated"]:
+        raise RuntimeError("The ACP + adaptive run unexpectedly violated safety")
+    if not results["No ACP + non-adaptive"]["safety_violated"]:
+        raise RuntimeError("The No ACP + non-adaptive run unexpectedly maintained safety")
 
     if plot:
         plot_cracbf_results(results)
