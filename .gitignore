@@ -9,3 +9,4 @@ tests/
 *.pkl
 *.png
 *.pdf
+*.txt

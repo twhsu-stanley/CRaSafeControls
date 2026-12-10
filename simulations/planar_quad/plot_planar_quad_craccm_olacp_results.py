@@ -2,6 +2,7 @@ import os
 import pickle
 import sys
 from pathlib import Path
+from pprint import pformat
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -9,8 +10,10 @@ import numpy as np
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
 
 
-def plot_craccm_results(results, desired_trajectory=None, file_format="png"):
-    """Compare each run against its reference and save figures in results as PNG or PDF."""
+def plot_craccm_results(
+    results, desired_trajectory=None, file_format="png", *, config=None, base_params=None
+):
+    """Compare each run against its reference and save figures and a text summary."""
     if file_format not in ("png", "pdf"):
         raise ValueError('file_format must be "png" or "pdf"')
     items = (
@@ -53,6 +56,7 @@ def plot_craccm_results(results, desired_trajectory=None, file_format="png"):
     fig, ax = plt.subplots(figsize=(8, 6))
     position_fig, position_ax = plt.subplots(figsize=(8, 6))
     figures.extend((fig, position_fig))
+    comparison_rows = []
     for label, result in items:
         x_d_hist = result.get("x_d_hist")
         if x_d_hist is None:
@@ -63,6 +67,14 @@ def plot_craccm_results(results, desired_trajectory=None, file_format="png"):
         error = result["x_hist"] - x_d_hist
         tracking_error = np.linalg.norm(error, axis=1)
         position_error = np.linalg.norm(error[:, :2], axis=1)
+        max_control = np.nanmax(np.linalg.norm(result["u_hist"], axis=1))
+        max_slack = np.nanmax(result["slack_hist"])
+        comparison_rows.append((
+            label,
+            f"{np.sqrt(np.mean(tracking_error**2)):.4f}", f"{np.max(tracking_error):.4f}",
+            f"{np.sqrt(np.mean(position_error**2)):.4f}", f"{np.max(position_error):.4f}",
+            f"{max_control:.4f}", f"{max_slack:.2e}", result["status"],
+        ))
         color = color_map[label]
         for error_ax, values in ((ax, tracking_error), (position_ax, position_error)):
             error_ax.plot(result["t"], values, color=color, label=label)
@@ -220,6 +232,27 @@ def plot_craccm_results(results, desired_trajectory=None, file_format="png"):
     plt.tight_layout()
     results_directory = Path(__file__).resolve().parent / "results"
     results_directory.mkdir(exist_ok=True)
+    row_format = "{:<22} | {:>9} | {:>9} | {:>16} | {:>16} | {:>11} | {:>9} | {}"
+    header = row_format.format(
+        "Method", "RMS state", "Max state", "RMS position (m)", "Max position (m)",
+        "Max control", "Max slack", "Status",
+    )
+    parameters = {key: value for key, value in (config or {}).items() if key != "nominal_waypoints"}
+    summary = "\n".join((
+        "Experimental settings",
+        "\nconfig",
+        pformat(parameters, sort_dicts=False),
+        "\nbase_params",
+        pformat(base_params or {}, sort_dicts=False),
+        "\nController comparison",
+        header,
+        "-" * len(header),
+        *(row_format.format(*row) for row in comparison_rows),
+        "",
+    ))
+    print(summary, end="")
+    (results_directory / "planar_quad_summary.txt").write_text(summary, encoding="utf-8")
+
     for figure in figures:
         filename = results_directory / f"{figure.get_label()}.{file_format}"
         figure.savefig(filename, format=file_format, dpi=300, bbox_inches="tight")
@@ -236,15 +269,6 @@ if __name__ == "__main__":
         results = data["results"]
         desired_trajectory = data.get("desired_trajectories", data.get("desired_trajectory"))
 
-    #Print metrics for each setting
-    for setting, result in results.items():
-        print(f"Setting: {setting}")
-        print(f"  RMS tracking error: {result["metrics"]["rms_error"]:.4f}")
-        print(f"  Max tracking error: {result["metrics"]["max_error"]:.4f}")
-        print(f"  Max control input: {result["metrics"]["max_control"]:.4f}")
-        print(f"  Max slack: {result["metrics"]["max_slack"]:.2e}")
-        print(f"  Status: {result["status"]}")
-
-
-    # Plot the results
-    plot_craccm_results(results, desired_trajectory, file_format="png")
+    plot_craccm_results(
+        results, desired_trajectory, config=data.get("config"), base_params=data.get("base_params")
+    )
