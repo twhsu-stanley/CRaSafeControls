@@ -107,7 +107,8 @@ def run_pretraining(system, olacp, config, plot=True):
                 raise RuntimeError(f"Data collection diverged at t={t + dt}")
 
         olacp.estimate_uncertainty(dt)
-        score = float(olacp.compute_score(system.a_ub, system.a_lb))
+        olacp.fit_parameter(system.a_ub, system.a_lb)
+        score = float(olacp.compute_score(olacp.a_k))
         interval_true = np.asarray(olacp._w_buffer, dtype=float)
         interval_fitted = np.asarray([Y_t @ olacp.a_k for Y_t in olacp._Y_buffer])
         interval_error = np.sum((interval_fitted - interval_true) ** 2, axis=1)
@@ -123,7 +124,7 @@ def run_pretraining(system, olacp, config, plot=True):
         true_uncertainty_hist[interval_slice] = interval_true
         fitted_uncertainty_hist[interval_slice] = interval_fitted
         score_hist[interval_index] = score
-        total_uncertainty_score_hist[interval_index] = np.linalg.norm(interval_true, axis=1).max()
+        total_uncertainty_score_hist[interval_index] = olacp.compute_score()
         theta_hist[interval_index + 1] = olacp.Theta
         olacp.clear_buffers()
 
@@ -325,8 +326,13 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     if not use_adaptive:
         online_olacp.a_k = np.zeros(system.adim)
     system.set_representation(online_olacp.Theta)
-    initial_quantile = online_olacp.compute_quantile()
-    system.cp_quantile = initial_quantile
+    initial_quantile = None
+    if use_cp:
+        initial_quantile = online_olacp.compute_quantile()
+        system.cp_quantile = initial_quantile
+    else:
+        online_olacp.S_cal.clear()
+        online_olacp.Q_k = None
     if np.shares_memory(system.Theta_hat, online_olacp.Theta):
         raise RuntimeError("The system and OLACP must own independent Theta arrays")
 
@@ -413,7 +419,7 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     a_k_hist = np.full_like(a_hat_hist, np.nan if use_adaptive else 0.0)
     rho_hist = np.zeros(sample_count)
     nu_hist = np.zeros(sample_count)
-    quantile_hist = np.zeros(sample_count)
+    quantile_hist = np.zeros(sample_count if use_cp else 0)
     theta_hist = np.zeros((sample_count,) + online_olacp.Theta.shape)
     true_uncertainty_hist = np.full((sample_count, system.xdim), np.nan)
     fitted_uncertainty_hist = np.full_like(true_uncertainty_hist, np.nan if use_adaptive else 0.0)
@@ -449,7 +455,8 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         a_hat_hist[index] = terminal_a_hat
         rho_hist[index] = terminal_rho
         nu_hist[index] = system.nu_ccm(terminal_rho)
-        quantile_hist[index] = system.cp_quantile
+        if use_cp:
+            quantile_hist[index] = system.cp_quantile
         theta_hist[index] = system.Theta_hat
         if np.all(np.isfinite(terminal_x)):
             true_uncertainty_hist[index] = system.true_uncertainty(terminal_x, sample_time)
@@ -503,7 +510,8 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         a_hat_hist[sample_index] = a_hat
         rho_hist[sample_index] = rho
         nu_hist[sample_index] = system.nu_ccm(rho)
-        quantile_hist[sample_index] = system.cp_quantile
+        if use_cp:
+            quantile_hist[sample_index] = system.cp_quantile
         theta_hist[sample_index] = system.Theta_hat
 
         u, slack = system.ctrl_craccm(
@@ -580,11 +588,18 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
 
         if (sample_index + 1) % I_length == 0:
             online_olacp.estimate_uncertainty(dt)
-            score = float(online_olacp.compute_score(system.a_ub, system.a_lb, fit=use_adaptive))
+            if use_adaptive:
+                online_olacp.fit_parameter(system.a_ub, system.a_lb)
+            if use_cp:
+                score = online_olacp.compute_score(online_olacp.a_k if use_adaptive else None)
+                miscoverage = online_olacp.update_delta(score)
+                online_olacp.append_score(score)
+                score_hist.append(score)
+                delta_hist.append(online_olacp.delta)
+                miscoverage_hist.append(miscoverage)
+                system.cp_quantile = online_olacp.compute_quantile()
             interval_true = np.asarray(online_olacp._w_buffer, dtype=float)
             interval_fitted = np.asarray([Y_t @ online_olacp.a_k for Y_t in online_olacp._Y_buffer])
-            miscoverage = online_olacp.update_delta(score)
-            online_olacp.append_score(score)
             representation_update = online_olacp.update_representation() if use_adaptive else None
             interval_start = sample_index - I_length + 1
             interval_slice = slice(interval_start, sample_index + 1)
@@ -592,12 +607,8 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
             true_uncertainty_hist[interval_slice] = interval_true
             fitted_uncertainty_hist[interval_slice] = interval_fitted
             interval_times.append(t)
-            score_hist.append(score)
-            delta_hist.append(online_olacp.delta)
-            miscoverage_hist.append(miscoverage)
             if representation_update is not None:
                 system.set_representation(representation_update["Theta"])
-            system.cp_quantile = online_olacp.compute_quantile()
             online_olacp.clear_buffers()
 
     used_slice = slice(0, last_sample_index + 1)
@@ -886,7 +897,7 @@ def main():
         run_olacp = copy.deepcopy(pretrained_olacp)
         if np.shares_memory(run_olacp.Theta, pretrained_olacp.Theta):
             raise RuntimeError(f"{label}: online and pretrained OLACP objects share Theta memory")
-        if not use_adaptive:
+        if use_cp and not use_adaptive:
             run_olacp.S_cal.clear()
             run_olacp.S_cal.extend(pretrained_total_scores)
         results[label] = run_craccm_simulation(

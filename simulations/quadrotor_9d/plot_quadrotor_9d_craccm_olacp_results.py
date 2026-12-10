@@ -210,11 +210,7 @@ def plot_craccm_results(
     adaptation_fig.set_label("quadrotor_9d_adaptation")
     adaptation_panels = adaptation_fig.subfigures(setting_rows, setting_columns, squeeze=False)
 
-    olacp_fig = plt.figure(figsize=(7 * setting_columns, 5 * setting_rows), constrained_layout=True)
-    olacp_fig.suptitle("ACP diagnostics")
-    olacp_fig.set_label("quadrotor_9d_acp_diagnostics")
-    olacp_panels = olacp_fig.subfigures(setting_rows, setting_columns, squeeze=False)
-    figures.extend((trajectory_fig, adaptation_fig, olacp_fig))
+    figures.extend((trajectory_fig, adaptation_fig))
 
     for index, (label, result) in enumerate(items):
         color = color_map[label]
@@ -283,20 +279,28 @@ def plot_craccm_results(
         axs[5].grid(True)
         axs[0].legend()
 
-        panel = olacp_panels.flat[index]
-        panel.suptitle(label)
-        axs = panel.subplots(3, 1, sharex=True)
-        axs[0].step(result["interval_times"], result["score_hist"], where="post", label=r"$s_k$")
-        axs[0].step(result["t"], result["quantile_hist"], where="post", label=r"$Q_k$")
-        axs[1].step(result["interval_times"], result["delta_hist"], where="post")
-        axs[2].step(result["interval_times"], result["miscoverage_hist"], where="post")
-        axs[0].set_ylabel("score")
-        axs[1].set_ylabel(r"$\delta_k$")
-        axs[2].set_ylabel("miscoverage")
-        axs[2].set_xlabel("time (s)")
-        for ax in axs:
-            ax.grid(True)
-        axs[0].legend()
+    acp_items = [(label, result) for label, result in items if result["use_cp"]]
+    if acp_items:
+        fig = plt.figure(figsize=(7 * len(acp_items), 5), constrained_layout=True)
+        fig.suptitle("ACP diagnostics")
+        fig.set_label("quadrotor_9d_acp_diagnostics")
+        figures.append(fig)
+        panels = fig.subfigures(1, len(acp_items), squeeze=False)
+        for (label, result), panel in zip(acp_items, panels.flat):
+            panel.suptitle(label)
+            axs = panel.subplots(3, 1, sharex=True)
+            times = result["interval_times"]
+            axs[0].step(times, result["score_hist"], where="post", label=r"$s_k$")
+            axs[0].step(result["t"], result["quantile_hist"], where="post", label=r"$Q_k$")
+            axs[1].step(times, result["delta_hist"], where="post")
+            axs[2].step(times, result["miscoverage_hist"], where="post")
+            axs[0].set_ylabel("score")
+            axs[1].set_ylabel(r"$\delta_k$")
+            axs[2].set_ylabel("miscoverage")
+            axs[2].set_xlabel("time (s)")
+            for ax in axs:
+                ax.grid(True)
+            axs[0].legend()
 
     fig, ax = plt.subplots(figsize=(8, 6))
     figures.append(fig)

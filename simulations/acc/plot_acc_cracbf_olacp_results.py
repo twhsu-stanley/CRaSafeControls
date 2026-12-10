@@ -112,40 +112,37 @@ def plot_cracbf_results(results, file_format="png", *, config=None):
     fig.suptitle("CRaCBF safety comparison")
     fig.set_label("acc_cbf")
 
-    fig = plt.figure(figsize=(7 * setting_columns, 5 * setting_rows), constrained_layout=True)
-    figures.append(fig)
-    panels = fig.subfigures(setting_rows, setting_columns, squeeze=False)
-    for (label, result), panel in zip(items, panels.flat):
-        color = color_map[label]
-        axs = panel.subplots(3, 1, sharex=True)
-        panel.suptitle(label)
-        axs[0].step(
-            result["interval_times"],
-            result["score_hist"],
-            where="post",
-            color=color,
-            label=r"$s_k$",
-        )
-        axs[0].step(
-            result["t"],
-            result["quantile_hist"],
-            where="post",
-            color=color,
-            linestyle=":",
-            label=r"$Q_k$",
-        )
-        axs[1].step(result["interval_times"], result["delta_hist"], where="post", color=color)
-        axs[2].step(result["interval_times"], result["miscoverage_hist"], where="post", color=color)
-        axs[0].set_ylabel("score")
-        axs[1].set_ylabel(r"$\delta_k$")
-        axs[2].set_ylabel("miscoverage")
-        axs[2].set_xlabel("time (s)")
-        for ax in axs:
-            ax.set_xlim(0.0, maximum_time)
-            ax.grid(True)
-        axs[0].legend()
-    fig.suptitle("ACP diagnostics")
-    fig.set_label("acc_acp_diagnostics")
+    acp_items = [(label, result) for label, result in items if result["use_cp"]]
+    if acp_items:
+        fig = plt.figure(figsize=(7 * len(acp_items), 5), constrained_layout=True)
+        figures.append(fig)
+        panels = fig.subfigures(1, len(acp_items), squeeze=False)
+        for (label, result), panel in zip(acp_items, panels.flat):
+            color = color_map[label]
+            axs = panel.subplots(3, 1, sharex=True)
+            panel.suptitle(label)
+            times = result["interval_times"]
+            axs[0].step(times, result["score_hist"], where="post", color=color, label=r"$s_k$")
+            axs[0].step(
+                result["t"],
+                result["quantile_hist"],
+                where="post",
+                color=color,
+                linestyle=":",
+                label=r"$Q_k$",
+            )
+            axs[1].step(times, result["delta_hist"], where="post", color=color)
+            axs[2].step(times, result["miscoverage_hist"], where="post", color=color)
+            axs[0].set_ylabel("score")
+            axs[1].set_ylabel(r"$\delta_k$")
+            axs[2].set_ylabel("miscoverage")
+            axs[2].set_xlabel("time (s)")
+            for ax in axs:
+                ax.set_xlim(0.0, maximum_time)
+                ax.grid(True)
+            axs[0].legend()
+        fig.suptitle("ACP diagnostics")
+        fig.set_label("acc_acp_diagnostics")
 
     fig = plt.figure(figsize=(7 * setting_columns, 6 * setting_rows), constrained_layout=True)
     figures.append(fig)
