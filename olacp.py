@@ -190,7 +190,7 @@ class OLACP:
             maxlen=self.buffer_maxlen,
         )
 
-    def compute_score(self, a_ub, a_lb):
+    def compute_score(self, a_ub, a_lb, *, fit=True):
         """
         1. Fit the true (fictitious) parameter by solving the constrained least squares: 
                 a_k = argmin_a sum_{t in I_k} ||Y(x_t) a - w_t||_2^2
@@ -198,6 +198,8 @@ class OLACP:
            
         2. Compute the score: 
                 s_k = sup_{t in I_k} ||Y(x_t) a_k - w_t||_2
+
+        With fit=False, use a_k=0 and score the full uncertainty.
         """
 
         if len(self._w_buffer) == 0:
@@ -206,6 +208,10 @@ class OLACP:
             raise ValueError("Y and uncertainty buffers have inconsistent lengths")
 
         parameter_dimension = self._Y_buffer[0].shape[1]
+        if not fit:
+            self.a_k = np.zeros(parameter_dimension)
+            return np.linalg.norm(np.asarray(self._w_buffer), axis=1).max()
+
         a_lb = np.asarray(a_lb, dtype=float)
         a_ub = np.asarray(a_ub, dtype=float)
         if a_lb.size not in {1, parameter_dimension}:

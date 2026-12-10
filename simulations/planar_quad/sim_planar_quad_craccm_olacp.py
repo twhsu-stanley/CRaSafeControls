@@ -340,6 +340,8 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         raise RuntimeError("The pretrained OLACP contains an incomplete representation block")
     online_olacp.Y_Theta = system.Y_Theta
     online_olacp.representation_loss_gradient = system.representation_loss_gradient
+    if not use_adaptive:
+        online_olacp.a_k = np.zeros(system.adim)
     system.set_representation(online_olacp.Theta)
     system.cp_quantile = online_olacp.compute_quantile()
     if np.shares_memory(system.Theta_hat, online_olacp.Theta):
@@ -428,13 +430,13 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     energy_hist = np.full(sample_count, np.nan)
     slack_hist = np.full(sample_count, np.nan)
     a_hat_hist = np.zeros((sample_count, system.adim))
-    a_k_hist = np.full((sample_count, system.adim), np.nan)
+    a_k_hist = np.full_like(a_hat_hist, np.nan if use_adaptive else 0.0)
     rho_hist = np.zeros(sample_count)
     nu_hist = np.zeros(sample_count)
     quantile_hist = np.zeros(sample_count)
     theta_hist = np.zeros((sample_count,) + online_olacp.Theta.shape)
     true_uncertainty_hist = np.full((sample_count, system.xdim), np.nan)
-    fitted_uncertainty_hist = np.full((sample_count, system.xdim), np.nan)
+    fitted_uncertainty_hist = np.full_like(true_uncertainty_hist, np.nan if use_adaptive else 0.0)
     mpc_solve_time_hist = np.zeros(sample_count)
     mpc_replan_hist = np.zeros(sample_count, dtype=bool)
     mpc_iterations_hist = np.full(sample_count, np.nan)
@@ -590,16 +592,14 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
 
         if (sample_index + 1) % I_length == 0:
             online_olacp.estimate_uncertainty(dt)
-            fitted_score = float(online_olacp.compute_score(system.a_ub, system.a_lb))
+            score = float(online_olacp.compute_score(system.a_ub, system.a_lb, fit=use_adaptive))
             interval_true = np.asarray(online_olacp._w_buffer, dtype=float)
             interval_fitted = np.asarray(
                 [Y_t @ online_olacp.a_k for Y_t in online_olacp._Y_buffer]
             )
-            total_score = float(np.linalg.norm(interval_true, axis=1).max())
-            score = fitted_score if use_adaptive else total_score
             miscoverage = online_olacp.update_delta(score)
             online_olacp.append_score(score)
-            representation_update = online_olacp.update_representation()
+            representation_update = online_olacp.update_representation() if use_adaptive else None
             interval_start = sample_index - I_length + 1
             interval_slice = slice(interval_start, sample_index + 1)
             a_k_hist[interval_slice] = online_olacp.a_k
