@@ -154,6 +154,9 @@ def run_pretraining(system, olacp, config, plot=True):
     print(f"Pretraining complete: quantile Q_k={quantile:.3e}; final fitted a_k={olacp.a_k}")
 
     if plot:
+        results_directory = Path(__file__).resolve().parent / "results"
+        results_directory.mkdir(exist_ok=True)
+
         fig, axs = plt.subplots(3, 3, sharex=True, figsize=(10, 8))
         for state_index, ax in enumerate(axs.flat):
             ax.plot(t_pre, x_hist[:, state_index])
@@ -163,6 +166,9 @@ def run_pretraining(system, olacp, config, plot=True):
         axs[-1, 1].set_xlabel("time (s)")
         axs[-1, 2].set_xlabel("time (s)")
         fig.suptitle("Pretraining: states")
+        fig.savefig(
+            results_directory / "quadrotor_9d_pretraining_states.png", dpi=300, bbox_inches="tight"
+        )
 
         fig, axs = plt.subplots(system.udim, 1, sharex=True, figsize=(8, 8))
         for input_index, ax in enumerate(np.atleast_1d(axs)):
@@ -171,6 +177,11 @@ def run_pretraining(system, olacp, config, plot=True):
             ax.grid(True)
         np.atleast_1d(axs)[-1].set_xlabel("time (s)")
         fig.suptitle("Pretraining: control inputs")
+        fig.savefig(
+            results_directory / "quadrotor_9d_pretraining_controls.png",
+            dpi=300,
+            bbox_inches="tight",
+        )
 
         fig, axs = plt.subplots(
             system.theta_shape[0], system.theta_shape[1], sharex=True, figsize=(12, 10)
@@ -183,6 +194,11 @@ def run_pretraining(system, olacp, config, plot=True):
                 ax.grid(True)
         axs[-1, 0].set_xlabel("time (s)")
         fig.suptitle("Pretraining: representation parameters (Theta)")
+        fig.savefig(
+            results_directory / "quadrotor_9d_pretraining_representation.png",
+            dpi=300,
+            bbox_inches="tight",
+        )
 
         fig, axs = plt.subplots(system.adim, 1, sharex=True, figsize=(8, 6))
         for i, ax in enumerate(np.atleast_1d(axs)):
@@ -191,6 +207,11 @@ def run_pretraining(system, olacp, config, plot=True):
             ax.grid(True)
         np.atleast_1d(axs)[-1].set_xlabel("time (s)")
         fig.suptitle("Pretraining: fitted parameters (a_k)")
+        fig.savefig(
+            results_directory / "quadrotor_9d_pretraining_fitted_parameters.png",
+            dpi=300,
+            bbox_inches="tight",
+        )
 
         fig, axs = plt.subplots(5, 1, sharex=True, figsize=(8, 10))
         for ax, component in zip(axs, (3, 4, 5, 6, 7)):
@@ -201,12 +222,22 @@ def run_pretraining(system, olacp, config, plot=True):
             ax.legend()
         axs[-1].set_xlabel("time (s)")
         fig.suptitle(r"Pretraining: $Y_\Theta(x)a_k$ versus true uncertainty")
+        fig.savefig(
+            results_directory / "quadrotor_9d_pretraining_uncertainty_fit.png",
+            dpi=300,
+            bbox_inches="tight",
+        )
 
         fig, ax = plt.subplots(figsize=(8, 4))
         ax.semilogy(t_pre, np.maximum(prediction_error_hist, 1e-16))
         ax.set_xlabel("time (s)")
         ax.set_ylabel("squared prediction error")
         ax.grid(True)
+        fig.savefig(
+            results_directory / "quadrotor_9d_pretraining_prediction_loss.png",
+            dpi=300,
+            bbox_inches="tight",
+        )
 
         plt.show()
 
@@ -676,321 +707,7 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     return result
 
 
-def plot_craccm_results(results, desired_trajectory=None, file_format="png", *, config=None):
-    """Compare each run against its reference and save figures in results as PNG or PDF."""
-    if file_format not in ("png", "pdf"):
-        raise ValueError('file_format must be "png" or "pdf"')
-    items = (
-        list(results.items())
-        if isinstance(results, dict)
-        else [(result["label"], result) for result in results]
-    )
-    if not items:
-        raise ValueError("At least one result is required")
-    trajectories = {}
-    for label, result in items:
-        trajectory = result.get("desired_trajectory")
-        if trajectory is None and desired_trajectory is not None:
-            if "x_d" in desired_trajectory:
-                trajectory = desired_trajectory
-            else:
-                trajectory = desired_trajectory[label]
-        if trajectory is None:
-            raise ValueError(f"{label}: no desired trajectory is available")
-        trajectories[label] = trajectory
-    reference_label, reference = max(items, key=lambda item: len(item[1]["t"]))
-    for label, result in items:
-        if result is reference:
-            continue
-        if not np.allclose(result["x_hist"][0], reference["x_hist"][0]):
-            raise RuntimeError(f"{label}: comparison initial state does not match")
-        if not np.allclose(
-            result["uncertainty_schedule_values"], reference["uncertainty_schedule_values"]
-        ):
-            raise RuntimeError(f"{label}: comparison uncertainty schedule does not match")
-
-    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
-    color_map = {label: colors[index % len(colors)] for index, (label, _) in enumerate(items)}
-    maximum_time = max(float(result["t"][-1]) for _, result in items)
-    figures = []
-    reference_times = np.asarray(reference["t"])
-    waypoints = trajectories[reference_label].get("waypoints")
-    waypoint_times = trajectories[reference_label].get("waypoint_times")
-    interval_duration = config.get("interval_duration") if config is not None else None
-    if interval_duration is None and waypoint_times is not None and len(waypoint_times) > 1:
-        interval_duration = waypoint_times[1] - waypoint_times[0]
-    position_guide = reference.get("position_guide_hist")
-    if (
-        position_guide is None and waypoints is not None and interval_duration is not None
-        and config is not None and "position_guide" in config
-    ):
-        guide = build_waypoint_cost_guide(waypoints, interval_duration, config)
-        position_guide = guide(reference_times).T
-    state_labels = (
-        "x (m)",
-        "y (m)",
-        "z (m)",
-        r"$v_x$",
-        r"$v_y$",
-        r"$v_z$",
-        r"$\phi$ (rad)",
-        r"$\theta$ (rad)",
-        r"$\psi$ (rad)",
-    )
-
-    fig, ax = plt.subplots(figsize=(8, 6))
-    figures.append(fig)
-    desired_histories = {}
-    for label, result in items:
-        x_d_hist = result.get("x_d_hist")
-        if x_d_hist is None:
-            trajectory = trajectories[label]
-            x_d_hist = np.column_stack(
-                [np.interp(result["t"], trajectory["t_x"], state) for state in trajectory["x_d"]]
-            )
-        desired_histories[label] = x_d_hist
-        tracking_error = np.linalg.norm(result["x_hist"] - x_d_hist, axis=1)
-        ax.plot(result["t"], tracking_error, color=color_map[label], label=label)
-        if result["status"] != "completed":
-            ax.plot(result["t"][-1], tracking_error[-1], "x", color=color_map[label], markersize=9)
-    ax.set_xlabel("time (s)")
-    ax.set_ylabel(r"$\|x(t)-x_d(t)\|_2$")
-    ax.set_xlim(0.0, maximum_time)
-    ax.grid(True)
-    ax.legend()
-    fig.suptitle("Nine-state quadrotor tracking error comparison")
-    fig.set_label("quadrotor_9d_tracking_error")
-
-    fig, axs = plt.subplots(5, 1, sharex=True, figsize=(8, 10))
-    figures.append(fig)
-    for label, result in items:
-        color = color_map[label]
-        for input_index, ax in enumerate(axs[:4]):
-            ax.plot(
-                result["t"],
-                result["u_hist"][:, input_index],
-                color=color,
-                label=f"control: {label}",
-            )
-            ax.plot(
-                result["t"],
-                result["u_d_hist"][:, input_index],
-                "--",
-                color=color,
-                label=f"reference: {label}",
-            )
-        axs[4].semilogy(
-            result["t"], np.maximum(result["slack_hist"], 1e-12), color=color, label=label
-        )
-    for input_index, ax in enumerate(axs[:4]):
-        ax.set_ylabel(rf"$u_{input_index + 1}$")
-    axs[4].set_ylabel("QP slack")
-    axs[4].set_xlabel("time (s)")
-    for ax in axs:
-        ax.set_xlim(0.0, maximum_time)
-        ax.grid(True)
-        ax.legend(fontsize="small")
-    fig.suptitle("Nine-state quadrotor controls and QP slack comparison")
-    fig.set_label("quadrotor_9d_control_slack")
-
-    comparison = plt.figure(figsize=(12, 9), constrained_layout=True)
-    figures.append(comparison)
-    comparison.set_label("quadrotor_9d_comparison")
-    grid = comparison.add_gridspec(3, 2)
-    position_axes = [comparison.add_subplot(grid[i, 0]) for i in range(3)]
-    path = comparison.add_subplot(grid[0, 1], projection="3d")
-    error = comparison.add_subplot(grid[1, 1])
-    correction = comparison.add_subplot(grid[2, 1])
-    path.set(xlabel="x (m)", ylabel="y (m)", zlabel="z (m)")
-    error.set(xlabel="time (s)", ylabel=r"$\|p-p_d\|_2$ (m)")
-    correction.set(xlabel="time (s)", ylabel=r"$\|u-u_d\|_2$")
-
-    inputs, input_axes = plt.subplots(4, 1, sharex=True, figsize=(10, 8), constrained_layout=True)
-    figures.append(inputs)
-    inputs.set_label("quadrotor_9d_inputs")
-    input_labels = (
-        r"Thrust acceleration (m/s$^2$)",
-        r"Body rate $\omega_x$ (rad/s)",
-        r"Body rate $\omega_y$ (rad/s)",
-        r"Body rate $\omega_z$ (rad/s)",
-    )
-    reference_plot, reference_axes = plt.subplots(
-        3, 1, sharex=True, figsize=(10, 7), constrained_layout=True
-    )
-    figures.append(reference_plot)
-    reference_plot.set_label("quadrotor_9d_reference")
-
-    for label, result in items:
-        times = result["t"]
-        positions = result["x_hist"][:, :3]
-        desired_positions = desired_histories[label][:, :3]
-        color = color_map[label]
-        for i, (position_ax, reference_ax) in enumerate(zip(position_axes, reference_axes)):
-            position_ax.plot(times, positions[:, i], color=color, label=label)
-            reference_ax.plot(times, desired_positions[:, i], color=color, label=label)
-        path.plot(*positions.T, color=color, label=label)
-        position_error = np.linalg.norm(positions - desired_positions, axis=1)
-        control_correction = np.linalg.norm(result["u_hist"] - result["u_d_hist"], axis=1)
-        error.plot(times, position_error, color=color, label=label)
-        correction.plot(times, control_correction, color=color, label=label)
-        for i, ax in enumerate(input_axes):
-            ax.plot(times, result["u_hist"][:, i], color=color, label=label)
-
-    if position_guide is not None:
-        path.plot(*position_guide.T, "k--", label="position cost guide")
-    for i, (position_ax, reference_ax) in enumerate(zip(position_axes, reference_axes)):
-        if position_guide is not None:
-            guide_component = position_guide[:, i]
-            position_ax.plot(reference_times, guide_component, "k:", label="position cost guide")
-            reference_ax.plot(reference_times, guide_component, "k:", label="position cost guide")
-        if waypoints is not None and waypoint_times is not None:
-            reference_ax.plot(
-                waypoint_times, waypoints[:, i], "ko", markersize=3, label="waypoints"
-            )
-        for ax in (position_ax, reference_ax):
-            ax.set_ylabel(state_labels[i])
-            ax.grid(alpha=0.3)
-    for ax, input_label in zip(input_axes, input_labels):
-        ax.set_ylabel(input_label)
-        ax.grid(alpha=0.3)
-    for axes in (position_axes, reference_axes, input_axes):
-        axes[0].legend(fontsize="small", ncol=2)
-        axes[-1].set_xlabel("time (s)")
-    for ax in (error, correction):
-        ax.grid(alpha=0.3)
-
-    wind_schedule = reference.get("uncertainty_schedule_values")
-    if wind_schedule is not None and interval_duration is not None:
-        fig, ax = plt.subplots(figsize=(9, 4), constrained_layout=True)
-        figures.append(fig)
-        fig.set_label("quadrotor_9d_wind")
-        wind_schedule = np.asarray(wind_schedule)
-        wind_indices = np.floor(reference_times / interval_duration).astype(int)
-        wind_indices = np.clip(wind_indices, 0, wind_schedule.shape[1] - 1)
-        wind_history = wind_schedule[:, wind_indices]
-        for i, axis in enumerate("xyz"):
-            ax.step(reference_times, wind_history[i], where="post", label=f"wind {axis}")
-        ax.set(xlabel="time (s)", ylabel="Inertial wind (m/s)", title="Prescribed interval wind")
-        ax.grid(alpha=0.3)
-        ax.legend()
-
-    for label, result in items:
-        color = color_map[label]
-        trajectory = trajectories[label]
-        setting_name = "".join(c if c.isalnum() else " " for c in label.lower())
-        setting_name = "_".join(setting_name.split())
-        fig, axs = plt.subplots(3, 3, sharex=True, figsize=(10, 8))
-        figures.append(fig)
-        for state_index, ax in enumerate(axs.flat):
-            ax.plot(trajectory["t_x"], trajectory["x_d"][state_index], "k--", label="desired")
-            ax.plot(result["t"], result["x_hist"][:, state_index], color=color, label="actual")
-            if result["status"] != "completed":
-                ax.plot(
-                    result["t"][-1],
-                    result["x_hist"][-1, state_index],
-                    "x",
-                    color=color,
-                    markersize=9,
-                )
-            ax.set_ylabel(state_labels[state_index])
-            ax.set_xlim(0.0, float(result["t"][-1]))
-            ax.grid(True)
-        axs[0, 0].legend()
-        axs[-1, 0].set_xlabel("time (s)")
-        axs[-1, 1].set_xlabel("time (s)")
-        axs[-1, 2].set_xlabel("time (s)")
-        fig.suptitle(f"{label}: Nine-state quadrotor state tracking comparison")
-        fig.set_label(f"quadrotor_9d_states_{setting_name}")
-
-        fig = plt.figure(figsize=(8, 6))
-        ax = fig.add_subplot(111, projection="3d")
-        figures.append(fig)
-        ax.plot(*trajectory["x_d"][:3], "k--", label="desired")
-        waypoints = trajectory.get("waypoints")
-        if waypoints is not None:
-            ax.plot(*waypoints.T, "ko", markersize=3, label="waypoints")
-        ax.plot(*result["x_hist"][:, :3].T, color=color, label="actual")
-        if result["status"] != "completed":
-            ax.plot(*result["x_hist"][-1, :3], "x", color=color, markersize=9)
-        ax.set_xlabel(state_labels[0])
-        ax.set_ylabel(state_labels[1])
-        ax.set_zlabel(state_labels[2])
-        ax.grid(True)
-        ax.legend()
-        fig.suptitle(f"{label}: Nine-state quadrotor position tracking comparison")
-        fig.set_label(f"quadrotor_9d_trajectory_{setting_name}")
-
-        fig, axs = plt.subplots(6, 1, sharex=True, figsize=(8, 10))
-        figures.append(fig)
-        for parameter_index, ax in enumerate(axs[:4]):
-            ax.plot(result["t"], result["a_hat_hist"][:, parameter_index], color=color)
-            ax.plot(result["t"], result["a_k_hist"][:, parameter_index], "--", color=color)
-            ax.set_ylabel(rf"$a_{parameter_index + 1}$")
-            ax.grid(True)
-        axs[4].plot(result["t"], result["rho_hist"], color=color)
-        axs[5].plot(result["t"], result["nu_hist"], color=color)
-        axs[4].set_ylabel(r"$\rho$")
-        axs[5].set_ylabel(r"$\nu$")
-        axs[5].set_xlabel("time (s)")
-        axs[4].grid(True)
-        axs[5].grid(True)
-        fig.suptitle(f"{label}: CRaCCM adaptation and OLACP identification")
-        fig.set_label(f"quadrotor_9d_adaptation_{setting_name}")
-
-        fig, axs = plt.subplots(3, 1, sharex=True, figsize=(8, 7))
-        figures.append(fig)
-        axs[0].step(result["interval_times"], result["score_hist"], where="post", label=r"$s_k$")
-        axs[0].step(result["t"], result["quantile_hist"], where="post", label=r"$Q_k$")
-        axs[1].step(result["interval_times"], result["delta_hist"], where="post")
-        axs[2].step(result["interval_times"], result["miscoverage_hist"], where="post")
-        axs[0].set_ylabel("score")
-        axs[1].set_ylabel(r"$\delta_k$")
-        axs[2].set_ylabel("miscoverage")
-        axs[2].set_xlabel("time (s)")
-        for ax in axs:
-            ax.grid(True)
-        axs[0].legend()
-        fig.suptitle(f"{label}: Algorithm 1")
-        fig.set_label(f"quadrotor_9d_olacp_{setting_name}")
-
-    fig, axs = plt.subplots(5, 1, sharex=True, figsize=(8, 10))
-    figures.append(fig)
-    for ax, component in zip(axs, (3, 4, 5, 6, 7)):
-        for label, result in items:
-            ax.plot(
-                result["t"],
-                result["true_uncertainty_hist"][:, component],
-                color=color_map[label],
-                label=f"true: {label}",
-            )
-            ax.plot(
-                result["t"],
-                result["fitted_uncertainty_hist"][:, component],
-                "--",
-                color=color_map[label],
-                label=rf"$Y_{{\Theta_j}}(x)a_k$: {label}",
-            )
-        ax.set_xlim(0.0, maximum_time)
-        ax.set_ylabel(rf"$w_{component + 1}$")
-        ax.grid(True)
-        ax.legend(fontsize="small")
-    axs[-1].set_xlabel("time (s)")
-    fig.suptitle(r"Nine-state quadrotor: $Y_{\Theta_j}(x)a_k$ versus true uncertainty")
-    fig.set_label("quadrotor_9d_uncertainty_fit")
-
-    plt.tight_layout()
-    results_directory = Path(__file__).resolve().parent / "results"
-    results_directory.mkdir(exist_ok=True)
-    for figure in figures:
-        filename = results_directory / f"{figure.get_label()}.{file_format}"
-        figure.savefig(filename, format=file_format, dpi=300, bbox_inches="tight")
-    print(f"Saved {len(figures)} {file_format.upper()} figures to {results_directory}")
-    plt.show()
-
-    return figures
-
-
-def main(plot=True):
+def main():
     """Edit this setup, pretrain the uncertainty model and run the four controllers."""
     K_pre = 64
     N_cal = 32
@@ -1128,7 +845,7 @@ def main(plot=True):
         representation_loss_gradient=pretrain_system.representation_loss_gradient,
     )
     pretrained_olacp, pretraining_history = run_pretraining(
-        pretrain_system, olacp, config, plot=plot
+        pretrain_system, olacp, config, plot=True
     )
     pretrained_theta = pretrained_olacp.Theta.copy()
     pretrained_a_k = pretrained_olacp.a_k.copy()
@@ -1207,9 +924,6 @@ def main(plot=True):
             stream,
         )
     print(f"Saved results to {results_filename}")
-
-    if plot:
-        plot_craccm_results(results, desired_trajectories)
     return pretraining_history, desired_trajectories, results
 
 

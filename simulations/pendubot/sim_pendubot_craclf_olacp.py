@@ -146,6 +146,9 @@ def run_pretraining(system, olacp, config, plot=True):
     )
 
     if plot:
+        results_directory = Path(__file__).resolve().parent / "results"
+        results_directory.mkdir(exist_ok=True)
+
         state_labels = (
             r"$q_1$ (deg)",
             r"$q_2$ (deg)",
@@ -159,6 +162,9 @@ def run_pretraining(system, olacp, config, plot=True):
             ax.grid(True)
         axs[-1].set_xlabel("time (s)")
         fig.suptitle("Pretraining: states")
+        fig.savefig(
+            results_directory / "pendubot_pretraining_states.png", dpi=300, bbox_inches="tight"
+        )
 
         fig, axs = plt.subplots(2, 1, sharex=True, figsize=(8, 7))
         axs[0].plot(t_pre, u_hist)
@@ -171,6 +177,9 @@ def run_pretraining(system, olacp, config, plot=True):
         for ax in axs:
             ax.grid(True)
         fig.suptitle("Pretraining: torque and wind")
+        fig.savefig(
+            results_directory / "pendubot_pretraining_torque_wind.png", dpi=300, bbox_inches="tight"
+        )
 
         components = ((2, r"$w_3$"), (3, r"$w_4$"))
         fig, axs = plt.subplots(2, 1, sharex=True, figsize=(8, 7))
@@ -187,6 +196,11 @@ def run_pretraining(system, olacp, config, plot=True):
             ax.legend()
         axs[-1].set_xlabel("time (s)")
         fig.suptitle(r"Pretraining: $Y_\Theta(x)a_k$ versus true uncertainty")
+        fig.savefig(
+            results_directory / "pendubot_pretraining_uncertainty_fit.png",
+            dpi=300,
+            bbox_inches="tight",
+        )
 
         fig, ax = plt.subplots(1, 1, figsize=(8, 6))
         ax.semilogy(t_pre, np.maximum(prediction_error_hist, 1e-16), label="pretraining")
@@ -195,15 +209,18 @@ def run_pretraining(system, olacp, config, plot=True):
         ax.grid(True)
         ax.legend()
         fig.suptitle("Pretraining: uncertainty-model prediction loss")
+        fig.savefig(
+            results_directory / "pendubot_pretraining_prediction_loss.png",
+            dpi=300,
+            bbox_inches="tight",
+        )
 
         plt.show()
 
     return olacp, history
 
 
-def run_craclf_simulation(
-    system, online_olacp, config, use_cp, use_adaptive, plot=False, label=None
-):
+def run_craclf_simulation(system, online_olacp, config, use_cp, use_adaptive, label=None):
     """Run one main CRaCLF experiment"""
     if bool(system.use_cp) != bool(use_cp) or bool(system.use_adaptive) != bool(use_adaptive):
         raise ValueError(
@@ -490,230 +507,11 @@ def run_craclf_simulation(
         f"max|u|={metrics['max_control']:.2f}, max_slack={metrics['max_slack']:.3e}"
     )
 
-    if plot:
-        plot_craclf_results({run_label: result})
     return result
 
 
-def plot_craclf_results(results, file_format="png"):
-    """Compare results and plot the longest recorded wind history.
-
-    Save figures in this example's results folder as PNG (default) or PDF.
-    """
-    if file_format not in ("png", "pdf"):
-        raise ValueError('file_format must be "png" or "pdf"')
-    items = (
-        list(results.items())
-        if isinstance(results, dict)
-        else [(result["label"], result) for result in results]
-    )
-    if not items:
-        raise ValueError("At least one CRaCLF result is required")
-
-    reference = max((result for _, result in items), key=lambda result: len(result["t"]))
-    for label, result in items:
-        if result is reference:
-            continue
-        if not np.array_equal(result["initial_state"], reference["initial_state"]):
-            raise RuntimeError(f"{label}: comparison initial state does not match")
-        for schedule_name in ("horizontal_wind_schedule", "vertical_wind_schedule"):
-            if not np.array_equal(result[schedule_name], reference[schedule_name]):
-                raise RuntimeError(f"{label}: comparison {schedule_name} does not match")
-
-    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
-    color_map = {label: colors[index % len(colors)] for index, (label, _) in enumerate(items)}
-    maximum_time = max(float(result["t"][-1]) for _, result in items)
-    figures = []
-
-    state_labels = (
-        r"$q_1$ (deg)",
-        r"$q_2$ (deg)",
-        r"$\dot q_1$ (deg/s)",
-        r"$\dot q_2$ (deg/s)",
-    )
-    fig, axs = plt.subplots(4, 1, sharex=True, figsize=(8, 7))
-    figures.append(fig)
-    for state_index, ax in enumerate(axs):
-        for label, result in items:
-            ax.plot(
-                result["t"],
-                np.rad2deg(result["x_hist"][:, state_index]),
-                color=color_map[label],
-                label=label,
-            )
-            if result["status"] != "completed":
-                ax.plot(
-                    result["t"][-1],
-                    np.rad2deg(result["x_hist"][-1, state_index]),
-                    "x",
-                    color=color_map[label],
-                    markersize=9,
-                )
-        ax.set_ylabel(state_labels[state_index])
-        ax.set_xlim(0.0, maximum_time)
-        ax.grid(True)
-    axs[0].legend()
-    axs[-1].set_xlabel("time (s)")
-    fig.suptitle("Pendubot state comparison")
-    fig.set_label("pendubot_states")
-
-    fig, axs = plt.subplots(2, 1, sharex=True, figsize=(8, 7))
-    figures.append(fig)
-    for label, result in items:
-        color = color_map[label]
-        axs[0].plot(result["t"], result["u_hist"], color=color, label=label)
-        axs[1].semilogy(
-            result["t"],
-            np.maximum(result["slack_hist"], 1e-12),
-            color=color,
-            label=label,
-        )
-    axs[0].set_ylabel("torque (N m)")
-    axs[1].set_ylabel("QP slack")
-    axs[1].set_xlabel("time (s)")
-    for ax in axs:
-        ax.set_xlim(0.0, maximum_time)
-        ax.grid(True)
-        ax.legend()
-    fig.suptitle("Pendubot control and QP slack comparison")
-    fig.set_label("pendubot_control_slack")
-
-    for label, result in items:
-        color = color_map[label]
-        result_end_time = float(result["t"][-1])
-        setting_name = "".join(c if c.isalnum() else " " for c in label.lower())
-        setting_name = "_".join(setting_name.split())
-        fig, axs = plt.subplots(Pendubot.adim + 2, 1, sharex=True, figsize=(8, 11))
-        figures.append(fig)
-        for parameter_index, ax in enumerate(axs[: Pendubot.adim]):
-            ax.plot(
-                result["t"],
-                result["a_hat_hist"][:, parameter_index],
-                color=color,
-                label=r"$\hat a$",
-            )
-            ax.plot(
-                result["t"],
-                result["a_k_hist"][:, parameter_index],
-                "--",
-                color=color,
-                label=r"$a_k$",
-            )
-            ax.set_ylabel(f"a{parameter_index + 1}")
-            ax.set_xlim(0.0, result_end_time)
-            ax.grid(True)
-        axs[-2].plot(result["t"], result["rho_hist"], color=color, label=r"$\rho$")
-        axs[-1].plot(result["t"], result["nu_hist"], color=color, label=r"$\nu(\rho)$")
-        axs[-2].set_ylabel(r"$\rho$")
-        axs[-1].set_ylabel(r"$\nu$")
-        for ax in axs[-2:]:
-            ax.set_xlim(0.0, result_end_time)
-            ax.grid(True)
-            ax.legend()
-        axs[0].legend()
-        axs[-1].set_xlabel("time (s)")
-        fig.suptitle(f"{label}: CRaCLF adaptation and OLACP identification")
-        fig.set_label(f"pendubot_adaptation_{setting_name}")
-
-    for label, result in items:
-        color = color_map[label]
-        result_end_time = float(result["t"][-1])
-        setting_name = "".join(c if c.isalnum() else " " for c in label.lower())
-        setting_name = "_".join(setting_name.split())
-        fig, axs = plt.subplots(3, 1, sharex=True, figsize=(8, 7))
-        figures.append(fig)
-        axs[0].step(
-            result["interval_times"],
-            result["score_hist"],
-            where="post",
-            color=color,
-            label=r"$s_k$",
-        )
-        axs[0].step(
-            result["t"],
-            result["quantile_hist"],
-            where="post",
-            color=color,
-            linestyle=":",
-            label=r"$Q_k$",
-        )
-        axs[1].step(
-            result["interval_times"],
-            result["delta_hist"],
-            where="post",
-            color=color,
-            label=r"$\delta_k$",
-        )
-        axs[2].step(
-            result["interval_times"],
-            result["miscoverage_hist"],
-            where="post",
-            color=color,
-            label="miscoverage",
-        )
-        axs[0].set_ylabel("score")
-        axs[1].set_ylabel(r"$\delta_k$")
-        axs[2].set_ylabel("miscoverage")
-        axs[2].set_xlabel("time (s)")
-        for ax in axs:
-            ax.set_xlim(0.0, result_end_time)
-            ax.grid(True)
-            ax.legend()
-        fig.suptitle(f"{label}: Algorithm 1")
-        fig.set_label(f"pendubot_olacp_{setting_name}")
-
-    fig, ax = plt.subplots(figsize=(8, 4))
-    figures.append(fig)
-    for component, wind_label in enumerate((r"$v_{w,x}$", r"$v_{w,z}$")):
-        ax.step(reference["t"], reference["wind_hist"][:, component], where="post", label=wind_label)
-    ax.set_xlim(0.0, maximum_time)
-    ax.set_ylabel("wind velocity (m/s)")
-    ax.set_xlabel("time (s)")
-    ax.grid(True)
-    ax.legend()
-    fig.suptitle("Pendubot recorded wind history")
-    fig.set_label("pendubot_wind")
-
-    components = ((2, r"$w_3$"), (3, r"$w_4$"))
-    fig, axs = plt.subplots(2, 1, sharex=True, figsize=(8, 7))
-    figures.append(fig)
-    for ax, (component, component_label) in zip(axs, components):
-        for label, result in items:
-            ax.plot(
-                result["t"],
-                result["true_uncertainty_hist"][:, component],
-                color=color_map[label],
-                label=f"true: {label}",
-            )
-            ax.plot(
-                result["t"],
-                result["fitted_uncertainty_hist"][:, component],
-                "--",
-                color=color_map[label],
-                label=rf"$Y_{{\Theta_j}}(x)a_k$: {label}",
-            )
-        ax.set_xlim(0.0, maximum_time)
-        ax.set_ylabel(component_label)
-        ax.grid(True)
-        ax.legend(fontsize="small")
-    axs[-1].set_xlabel("time (s)")
-    fig.suptitle(r"Pendubot: $Y_{\Theta_j}(x)a_k$ versus true uncertainty")
-    fig.set_label("pendubot_uncertainty_fit")
-
-    plt.tight_layout()
-    results_directory = Path(__file__).resolve().parent / "results"
-    results_directory.mkdir(exist_ok=True)
-    for figure in figures:
-        filename = results_directory / f"{figure.get_label()}.{file_format}"
-        figure.savefig(filename, format=file_format, dpi=300, bbox_inches="tight")
-    print(f"Saved {len(figures)} {file_format.upper()} figures to {results_directory}")
-    plt.show()
-    
-    return figures
-
-
-def main(plot=False):
-    """Run the controller settings and save results, optionally displaying plots."""
+def main():
+    """Run pretraining, save its plots, and simulate the controller settings."""
     K_pre = 40
     N_cal = 30
     K = 6
@@ -835,7 +633,7 @@ def main(plot=False):
         representation_loss_gradient=pretrain_system.representation_loss_gradient,
     )
     pretrained_olacp, pretraining_history = run_pretraining(
-        pretrain_system, olacp, config, plot=plot
+        pretrain_system, olacp, config, plot=True
     )
     pretrained_theta = pretrained_olacp.Theta.copy()
     pretrained_a_k = pretrained_olacp.a_k.copy()
@@ -914,9 +712,6 @@ def main(plot=False):
     separated = nonadaptive_metrics["tail_rms"] > 5.0 * acp_adaptive_metrics["tail_rms"]
     if not nonadaptive_failed or not separated:
         warnings.warn("The No ACP + non-adaptive run did not fail clearly")
-
-    if plot:
-        plot_craclf_results(results)
 
     return pretraining_history, results
 

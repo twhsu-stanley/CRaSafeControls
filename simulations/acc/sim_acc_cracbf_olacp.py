@@ -194,6 +194,9 @@ def run_pretraining(system, olacp, config, plot=True):
     )
 
     if plot:
+        results_directory = Path(__file__).resolve().parent / "results"
+        results_directory.mkdir(exist_ok=True)
+
         fig, axs = plt.subplots(3, 1, sharex=True, figsize=(8, 10))
         axs[0].plot(t_pre, x_hist[:, 1], label="ego velocity")
         axs[0].plot(t_pre, lead_velocity_hist, "--", label="lead velocity")
@@ -215,6 +218,9 @@ def run_pretraining(system, olacp, config, plot=True):
             ax.grid(True)
             ax.legend()
         fig.suptitle("Pretraining: expert control")
+        fig.savefig(
+            results_directory / "acc_pretraining_expert_control.png", dpi=300, bbox_inches="tight"
+        )
 
         components = ((1, r"$w_2=d/m$"), (2, r"$w_3=\Delta v_l$"))
         fig, axs = plt.subplots(2, 1, sharex=True, figsize=(8, 7))
@@ -226,6 +232,9 @@ def run_pretraining(system, olacp, config, plot=True):
             ax.legend()
         axs[-1].set_xlabel("time (s)")
         fig.suptitle(r"Pretraining: $Y_\Theta(x)a_k$ versus true uncertainty")
+        fig.savefig(
+            results_directory / "acc_pretraining_uncertainty_fit.png", dpi=300, bbox_inches="tight"
+        )
 
         fig, ax = plt.subplots(1, 1, figsize=(8, 6))
         ax.semilogy(t_pre, np.maximum(prediction_error_hist, 1e-16), label="pretraining")
@@ -234,15 +243,16 @@ def run_pretraining(system, olacp, config, plot=True):
         ax.grid(True)
         ax.legend()
         fig.suptitle("Pretraining: uncertainty-model prediction loss")
+        fig.savefig(
+            results_directory / "acc_pretraining_prediction_loss.png", dpi=300, bbox_inches="tight"
+        )
 
         plt.show()
 
     return olacp, history
 
 
-def run_cracbf_simulation(
-    system, online_olacp, config, use_cp, use_adaptive, plot=False, label=None
-):
+def run_cracbf_simulation(system, online_olacp, config, use_cp, use_adaptive, label=None):
     """Run one main CRaCBF experiment"""
     if bool(system.use_cp) != bool(use_cp) or bool(system.use_adaptive) != bool(use_adaptive):
         raise ValueError(
@@ -715,243 +725,11 @@ def run_cracbf_simulation(
         "interval_duration": interval_duration,
         "final_theta": online_olacp.Theta.copy(),
     }
-    if plot:
-        plot_cracbf_results({run_label: result})
     return result
 
 
-def plot_cracbf_results(results, file_format="png"):
-    """Compare results and save figures in this example's results folder as PNG or PDF."""
-    if file_format not in ("png", "pdf"):
-        raise ValueError('file_format must be "png" or "pdf"')
-    items = (
-        list(results.items())
-        if isinstance(results, dict)
-        else [(result["label"], result) for result in results]
-    )
-    if not items:
-        raise ValueError("At least one CRaCBF result is required")
-
-    reference = max((result for _, result in items), key=lambda result: len(result["t"]))
-    for label, result in items[1:]:
-        if not np.array_equal(result["initial_state"], reference["initial_state"]):
-            raise RuntimeError(f"{label}: comparison initial state does not match")
-        for key in ("d0_schedule", "wind_schedule", "delta_lead_schedule"):
-            if not np.array_equal(result[key], reference[key]):
-                raise RuntimeError(f"{label}: comparison disturbance schedule {key} does not match")
-
-    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
-    color_map = {label: colors[index % len(colors)] for index, (label, _) in enumerate(items)}
-    maximum_time = max(float(result["t"][-1]) for _, result in items)
-    figures = []
-
-    fig, axs = plt.subplots(2, 1, sharex=True, figsize=(8, 7))
-    figures.append(fig)
-    axs[0].plot(reference["t"], reference["lead_velocity_hist"], "k--", label="lead velocity")
-    axs[0].axhline(
-        reference["desired_velocity"], color="k", linestyle=":", label="desired velocity"
-    )
-    axs[1].axhline(reference["z_min"], color="r", linestyle="--", label="z_min")
-    for label, result in items:
-        color = color_map[label]
-        t = result["t"]
-        axs[0].plot(t, result["x_hist"][:, 1], color=color, label=f"ego: {label}")
-        axs[1].plot(t, result["x_hist"][:, 2], color=color, label=label)
-        if result["safety_violated"] or result.get("status") == "qp_failure":
-            axs[0].plot(t[-1], result["x_hist"][-1, 1], "x", color=color, markersize=9)
-            axs[1].plot(t[-1], result["x_hist"][-1, 2], "x", color=color, markersize=9)
-    axs[0].set_ylabel("velocity (m/s)")
-    axs[1].set_ylabel("z (m)")
-    for ax in axs:
-        ax.set_xlim(0.0, maximum_time)
-        ax.grid(True)
-        ax.legend()
-    fig.suptitle("ACC state comparison")
-    fig.set_label("acc_states")
-
-    fig, axs = plt.subplots(1, 1, sharex=True, figsize=(8, 7))
-    figures.append(fig)
-    axs.axhline(reference["u_max"], color="k", linestyle="--")
-    axs.axhline(reference["u_min"], color="k", linestyle="--")
-    for label, result in items:
-        color = color_map[label]
-        t = result["t"]
-        axs.plot(t, result["u_hist"], color=color, label=f"control: {label}")
-        axs.plot(t, result["u_ref_hist"], color=color, linestyle=":", label=f"nominal: {label}")
-    axs.set_ylabel("force (N)")
-    axs.set_xlabel("time (s)")
-    axs.set_xlim(0.0, maximum_time)
-    axs.grid(True)
-    axs.legend()
-    fig.suptitle("ACC control comparison")
-    fig.set_label("acc_controls")
-
-    fig, axs = plt.subplots(3, 1, sharex=True, figsize=(8, 7))
-    figures.append(fig)
-    for label, result in items:
-        color = color_map[label]
-        t = result["t"]
-        axs[0].plot(t, result["h_hist"], color=color, label=f"h: {label}")
-        axs[0].plot(
-            t,
-            result["tightened_margin_hist"],
-            color=color,
-            linestyle=":",
-            label=f"tightened: {label}",
-        )
-        axs[1].plot(t, result["physical_margin_hist"], color=color, label=label)
-        axs[2].plot(t, result["z_b_hist"], color=color, label=f"z_b: {label}")
-        axs[2].plot(
-            t, result["z_b_bound_hist"], color=color, linestyle="--", label=f"bound: {label}"
-        )
-        if result["safety_violated"] or result.get("status") == "qp_failure":
-            axs[0].plot(t[-1], result["h_hist"][-1], "x", color=color, markersize=10)
-    axs[0].axhline(0.0, color="r", linestyle="--")
-    axs[1].axhline(0.0, color="r", linestyle="--")
-    axs[0].set_ylabel("certificate")
-    axs[1].set_ylabel("z - z_min")
-    axs[2].set_ylabel("z_b")
-    axs[2].set_xlabel("time (s)")
-    for ax in axs:
-        ax.set_xlim(0.0, maximum_time)
-        ax.grid(True)
-        ax.legend()
-    fig.suptitle("CRaCBF safety comparison")
-    fig.set_label("acc_cbf")
-
-    fig, axs = plt.subplots(3, 1, sharex=True, figsize=(8, 7))
-    figures.append(fig)
-    for label, result in items:
-        color = color_map[label]
-        axs[0].step(
-            result["interval_times"],
-            result["score_hist"],
-            where="post",
-            color=color,
-            label=f"s_k: {label}",
-        )
-        axs[0].step(
-            result["t"],
-            result["quantile_hist"],
-            where="post",
-            color=color,
-            linestyle=":",
-            label=f"Q_k: {label}",
-        )
-        axs[1].step(
-            result["interval_times"], result["delta_hist"], where="post", color=color, label=label
-        )
-        axs[2].step(
-            result["interval_times"],
-            result["miscoverage_hist"],
-            where="post",
-            color=color,
-            label=label,
-        )
-    axs[0].set_ylabel("score")
-    axs[1].set_ylabel("delta_k")
-    axs[2].set_ylabel("miscoverage")
-    axs[2].set_xlabel("time (s)")
-    for ax in axs:
-        ax.set_xlim(0.0, maximum_time)
-        ax.grid(True)
-        ax.legend()
-    fig.suptitle("Algorithm 1 comparison")
-    fig.set_label("acc_olacp")
-
-    fig, axs = plt.subplots(ACC.adim, 1, sharex=True, figsize=(8, 7))
-    figures.append(fig)
-    for component in range(ACC.adim):
-        for label, result in items:
-            color = color_map[label]
-            axs[component].plot(
-                result["t"],
-                result["a_hat_hist"][:, component],
-                color=color,
-                label=f"hat a: {label}",
-            )
-            axs[component].plot(
-                result["t"],
-                result["a_k_hist"][:, component],
-                color=color,
-                linestyle="--",
-                label=f"a_k: {label}",
-            )
-        if component == 3:
-            axs[component].step(
-                reference["t"],
-                reference["true_a4_hist"],
-                where="post",
-                color="k",
-                linestyle=":",
-                label="true a4",
-            )
-        axs[component].set_ylabel(f"a{component + 1}")
-        axs[component].set_xlim(0.0, maximum_time)
-        axs[component].grid(True)
-    axs[0].legend()
-    axs[3].legend()
-    axs[-1].set_xlabel("time (s)")
-    fig.suptitle("CRaCBF adaptation and OLACP identification comparison")
-    fig.set_label("acc_adaptation")
-
-    fig, axs = plt.subplots(3, 1, sharex=True, figsize=(8, 7))
-    figures.append(fig)
-    for label, result in items:
-        color = color_map[label]
-        axs[0].plot(result["t"], result["nu_hist"], color=color, label=label)
-        axs[1].plot(result["t"], result["rho_hist"], color=color, label=label)
-        axs[2].semilogy(
-            result["t"],
-            np.maximum(result["prediction_error_hist"], 1e-16),
-            color=color,
-            label=label,
-        )
-    axs[0].set_ylabel("nu(rho)")
-    axs[1].set_ylabel("rho")
-    axs[2].set_ylabel("squared prediction error")
-    axs[2].set_xlabel("time (s)")
-    for ax in axs:
-        ax.set_xlim(0.0, maximum_time)
-        ax.grid(True)
-        ax.legend()
-    fig.suptitle("Scaling, projection, and prediction-loss comparison")
-    fig.set_label("acc_scaling_prediction_loss")
-
-    components = ((1, r"$w_2=d/m$"), (2, r"$w_3=\Delta v_l$"))
-    fig, axs = plt.subplots(2, 1, sharex=True, figsize=(8, 7))
-    figures.append(fig)
-    for ax, (component, component_label) in zip(axs, components):
-        for label, result in items:
-            ax.plot(
-                result["t"], result["true_uncertainty_hist"][:, component],
-                color=color_map[label], label=f"true: {label}",
-            )
-            ax.plot(
-                result["t"],
-                result["fitted_uncertainty_hist"][:, component],
-                "--",
-                color=color_map[label],
-                label=rf"$Y_{{\Theta_j}}(x)a_k$: {label}",
-            )
-        ax.set_xlim(0.0, maximum_time)
-        ax.set_ylabel(component_label)
-        ax.grid(True)
-        ax.legend(fontsize="small")
-    axs[-1].set_xlabel("time (s)")
-    fig.suptitle(r"ACC: $Y_{\Theta_j}(x)a_k$ versus true uncertainty")
-    fig.set_label("acc_uncertainty_fit")
-    results_directory = Path(__file__).resolve().parent / "results"
-    results_directory.mkdir(exist_ok=True)
-    for figure in figures:
-        filename = results_directory / f"{figure.get_label()}.{file_format}"
-        figure.savefig(filename, format=file_format, dpi=300, bbox_inches="tight")
-    print(f"Saved {len(figures)} {file_format.upper()} figures to {results_directory}")
-    return figures
-
-
-def main(plot=False):
-    """Run the controller settings and save results, optionally displaying plots."""
+def main():
+    """Run pretraining, save its plots, and simulate the controller settings."""
     K_pre = 40
     N_cal = 30
     K = 12
@@ -1091,7 +869,7 @@ def main(plot=False):
         representation_loss_gradient=pretrain_system.representation_loss_gradient,
     )
     pretrained_olacp, pretraining_history = run_pretraining(
-        pretrain_system, olacp, config, plot=plot
+        pretrain_system, olacp, config, plot=True
     )
     pretrained_theta = pretrained_olacp.Theta.copy()
     pretrained_a_k = pretrained_olacp.a_k.copy()
@@ -1162,10 +940,6 @@ def main(plot=False):
         raise RuntimeError("The ACP + adaptive run unexpectedly violated safety")
     if not results["No ACP + non-adaptive"]["safety_violated"]:
         raise RuntimeError("The No ACP + non-adaptive run unexpectedly maintained safety")
-
-    if plot:
-        plot_cracbf_results(results)
-        plt.show()
     return pretraining_history, results
 
 

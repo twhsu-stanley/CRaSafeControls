@@ -212,6 +212,9 @@ def run_pretraining(system, olacp, config, plot=True):
     )
 
     if plot:
+        results_directory = Path(__file__).resolve().parent / "results"
+        results_directory.mkdir(exist_ok=True)
+
         fig, axs = plt.subplots(3, 2, sharex=True, figsize=(8, 6))
         for state_index, ax in enumerate(axs.flat):
             ax.plot(t_pre, x_hist[:, state_index])
@@ -220,6 +223,9 @@ def run_pretraining(system, olacp, config, plot=True):
         axs[-1, 0].set_xlabel("time (s)")
         axs[-1, 1].set_xlabel("time (s)")
         fig.suptitle("Pretraining: states")
+        fig.savefig(
+            results_directory / "planar_quad_pretraining_states.png", dpi=300, bbox_inches="tight"
+        )
 
         fig, axs = plt.subplots(system.udim, 1, sharex=True, figsize=(8, 5))
         for input_index, ax in enumerate(np.atleast_1d(axs)):
@@ -228,6 +234,9 @@ def run_pretraining(system, olacp, config, plot=True):
             ax.grid(True)
         np.atleast_1d(axs)[-1].set_xlabel("time (s)")
         fig.suptitle("Pretraining: control inputs")
+        fig.savefig(
+            results_directory / "planar_quad_pretraining_controls.png", dpi=300, bbox_inches="tight"
+        )
 
         fig, axs = plt.subplots(system.theta_shape[0], system.theta_shape[1], sharex=True, figsize=(8, 6))
         for i in range(system.theta_shape[0]):
@@ -238,6 +247,11 @@ def run_pretraining(system, olacp, config, plot=True):
                 ax.grid(True)
         axs[-1, 0].set_xlabel("time (s)")
         fig.suptitle("Pretraining: representation parameters (Theta)")
+        fig.savefig(
+            results_directory / "planar_quad_pretraining_representation.png",
+            dpi=300,
+            bbox_inches="tight",
+        )
 
         fig, axs = plt.subplots(system.adim, 1, sharex=True, figsize=(8, 6))
         for i, ax in enumerate(np.atleast_1d(axs)):
@@ -246,6 +260,11 @@ def run_pretraining(system, olacp, config, plot=True):
             ax.grid(True)
         np.atleast_1d(axs)[-1].set_xlabel("time (s)")
         fig.suptitle("Pretraining: fitted parameters (a_k)")
+        fig.savefig(
+            results_directory / "planar_quad_pretraining_fitted_parameters.png",
+            dpi=300,
+            bbox_inches="tight",
+        )
 
         fig, axs = plt.subplots(2, 1, sharex=True, figsize=(8, 6))
         for ax, component in zip(axs, (3, 4)):
@@ -256,12 +275,22 @@ def run_pretraining(system, olacp, config, plot=True):
             ax.legend()
         axs[-1].set_xlabel("time (s)")
         fig.suptitle(r"Pretraining: $Y_\Theta(x)a_k$ versus true uncertainty")
+        fig.savefig(
+            results_directory / "planar_quad_pretraining_uncertainty_fit.png",
+            dpi=300,
+            bbox_inches="tight",
+        )
 
         fig, ax = plt.subplots(figsize=(8, 4))
         ax.semilogy(t_pre, np.maximum(prediction_error_hist, 1e-16))
         ax.set_xlabel("time (s)")
         ax.set_ylabel("squared prediction error")
         ax.grid(True)
+        fig.savefig(
+            results_directory / "planar_quad_pretraining_prediction_loss.png",
+            dpi=300,
+            bbox_inches="tight",
+        )
 
         plt.show()
 
@@ -689,204 +718,7 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     return result
 
 
-def plot_craccm_results(results, desired_trajectory=None, file_format="png"):
-    """Compare each run against its reference and save figures in results as PNG or PDF."""
-    if file_format not in ("png", "pdf"):
-        raise ValueError('file_format must be "png" or "pdf"')
-    items = (
-        list(results.items())
-        if isinstance(results, dict)
-        else [(result["label"], result) for result in results]
-    )
-    if not items:
-        raise ValueError("At least one result is required")
-    trajectories = {}
-    for label, result in items:
-        trajectory = result.get("desired_trajectory")
-        if trajectory is None and desired_trajectory is not None:
-            if "x_d" in desired_trajectory:
-                trajectory = desired_trajectory
-            else:
-                trajectory = desired_trajectory[label]
-        if trajectory is None:
-            raise ValueError(f"{label}: no desired trajectory is available")
-        trajectories[label] = trajectory
-    reference = max((result for _, result in items), key=lambda result: len(result["t"]))
-    for label, result in items:
-        if result is reference:
-            continue
-        if not np.allclose(result["x_hist"][0], reference["x_hist"][0]):
-            raise RuntimeError(f"{label}: comparison initial state does not match")
-        if not np.allclose(
-            result["uncertainty_schedule_values"], reference["uncertainty_schedule_values"]
-        ):
-            raise RuntimeError(f"{label}: comparison uncertainty schedule does not match")
-
-    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
-    color_map = {label: colors[index % len(colors)] for index, (label, _) in enumerate(items)}
-    maximum_time = max(float(result["t"][-1]) for _, result in items)
-    figures = []
-    state_labels = ("x (m)", "z (m)", r"$\phi$ (rad)", r"$v_x$", r"$v_z$", r"$\dot\phi$")
-
-    fig, ax = plt.subplots(figsize=(8, 6))
-    figures.append(fig)
-    for label, result in items:
-        x_d_hist = result.get("x_d_hist")
-        if x_d_hist is None:
-            trajectory = trajectories[label]
-            x_d_hist = np.column_stack(
-                [np.interp(result["t"], trajectory["t_x"], state) for state in trajectory["x_d"]]
-            )
-        tracking_error = np.linalg.norm(result["x_hist"] - x_d_hist, axis=1)
-        ax.plot(result["t"], tracking_error, color=color_map[label], label=label)
-        if result["status"] != "completed":
-            ax.plot(result["t"][-1], tracking_error[-1], "x", color=color_map[label], markersize=9)
-    ax.set_xlabel("time (s)")
-    ax.set_ylabel(r"$\|x(t)-x_d(t)\|_2$")
-    ax.set_xlim(0.0, maximum_time)
-    ax.grid(True)
-    ax.legend()
-    fig.suptitle("Planar-quadrotor tracking error comparison")
-    fig.set_label("planar_quad_tracking_error")
-
-    fig, axs = plt.subplots(3, 1, sharex=True, figsize=(8, 7))
-    figures.append(fig)
-    for label, result in items:
-        color = color_map[label]
-        for input_index, ax in enumerate(axs[:2]):
-            ax.plot(
-                result["t"], result["u_hist"][:, input_index],
-                color=color, label=f"control: {label}",
-            )
-            ax.plot(
-                result["t"], result["u_d_hist"][:, input_index], "--",
-                color=color, label=f"reference: {label}",
-            )
-        axs[2].semilogy(
-            result["t"], np.maximum(result["slack_hist"], 1e-12), color=color, label=label
-        )
-    for input_index, ax in enumerate(axs[:2]):
-        ax.set_ylabel(rf"$u_{input_index + 1}$")
-    axs[2].set_ylabel("QP slack")
-    axs[2].set_xlabel("time (s)")
-    for ax in axs:
-        ax.set_xlim(0.0, maximum_time)
-        ax.grid(True)
-        ax.legend(fontsize="small")
-    fig.suptitle("Planar-quadrotor controls and QP slack comparison")
-    fig.set_label("planar_quad_control_slack")
-
-    for label, result in items:
-        color = color_map[label]
-        trajectory = trajectories[label]
-        setting_name = "".join(c if c.isalnum() else " " for c in label.lower())
-        setting_name = "_".join(setting_name.split())
-        fig, axs = plt.subplots(3, 2, sharex=True, figsize=(8, 6))
-        figures.append(fig)
-        for state_index, ax in enumerate(axs.flat):
-            ax.plot(trajectory["t_x"], trajectory["x_d"][state_index], "k--", label="desired")
-            ax.plot(result["t"], result["x_hist"][:, state_index], color=color, label="actual")
-            if result["status"] != "completed":
-                ax.plot(
-                    result["t"][-1], result["x_hist"][-1, state_index], "x",
-                    color=color, markersize=9,
-                )
-            ax.set_ylabel(state_labels[state_index])
-            ax.set_xlim(0.0, float(result["t"][-1]))
-            ax.grid(True)
-        axs[0, 0].legend()
-        axs[-1, 0].set_xlabel("time (s)")
-        axs[-1, 1].set_xlabel("time (s)")
-        fig.suptitle(f"{label}: Planar-quadrotor state tracking comparison")
-        fig.set_label(f"planar_quad_states_{setting_name}")
-
-        fig, ax = plt.subplots(figsize=(8, 6))
-        figures.append(fig)
-        ax.plot(trajectory["x_d"][0], trajectory["x_d"][1], "k--", label="desired")
-        waypoints = trajectory.get("waypoints")
-        if waypoints is not None:
-            ax.plot(waypoints[:, 0], waypoints[:, 1], "ko", markersize=3, label="waypoints")
-        ax.plot(result["x_hist"][:, 0], result["x_hist"][:, 1], color=color, label="actual")
-        if result["status"] != "completed":
-            ax.plot(
-                result["x_hist"][-1, 0], result["x_hist"][-1, 1], "x", color=color, markersize=9
-            )
-        ax.set_xlabel(state_labels[0])
-        ax.set_ylabel(state_labels[1])
-        ax.grid(True)
-        ax.legend()
-        fig.suptitle(f"{label}: Planar-quadrotor x-z position tracking comparison")
-        fig.set_label(f"planar_quad_trajectory_{setting_name}")
-
-        fig, axs = plt.subplots(4, 1, sharex=True, figsize=(8, 8))
-        figures.append(fig)
-        for parameter_index, ax in enumerate(axs[:2]):
-            ax.plot(result["t"], result["a_hat_hist"][:, parameter_index], color=color)
-            ax.plot(result["t"], result["a_k_hist"][:, parameter_index], "--", color=color)
-            ax.set_ylabel(rf"$a_{parameter_index + 1}$")
-            ax.grid(True)
-        axs[2].plot(result["t"], result["rho_hist"], color=color)
-        axs[3].plot(result["t"], result["nu_hist"], color=color)
-        axs[2].set_ylabel(r"$\rho$")
-        axs[3].set_ylabel(r"$\nu$")
-        axs[3].set_xlabel("time (s)")
-        axs[2].grid(True)
-        axs[3].grid(True)
-        fig.suptitle(f"{label}: CRaCCM adaptation and OLACP identification")
-        fig.set_label(f"planar_quad_adaptation_{setting_name}")
-
-        fig, axs = plt.subplots(3, 1, sharex=True, figsize=(8, 7))
-        figures.append(fig)
-        axs[0].step(result["interval_times"], result["score_hist"], where="post", label=r"$s_k$")
-        axs[0].step(result["t"], result["quantile_hist"], where="post", label=r"$Q_k$")
-        axs[1].step(result["interval_times"], result["delta_hist"], where="post")
-        axs[2].step(result["interval_times"], result["miscoverage_hist"], where="post")
-        axs[0].set_ylabel("score")
-        axs[1].set_ylabel(r"$\delta_k$")
-        axs[2].set_ylabel("miscoverage")
-        axs[2].set_xlabel("time (s)")
-        for ax in axs:
-            ax.grid(True)
-        axs[0].legend()
-        fig.suptitle(f"{label}: Algorithm 1")
-        fig.set_label(f"planar_quad_olacp_{setting_name}")
-
-    fig, axs = plt.subplots(2, 1, sharex=True, figsize=(8, 6))
-    figures.append(fig)
-    for ax, component in zip(axs, (3, 4)):
-        for label, result in items:
-            ax.plot(
-                result["t"], result["true_uncertainty_hist"][:, component],
-                color=color_map[label], label=f"true: {label}",
-            )
-            ax.plot(
-                result["t"],
-                result["fitted_uncertainty_hist"][:, component],
-                "--",
-                color=color_map[label],
-                label=rf"$Y_{{\Theta_j}}(x)a_k$: {label}",
-            )
-        ax.set_xlim(0.0, maximum_time)
-        ax.set_ylabel(rf"$w_{component + 1}$")
-        ax.grid(True)
-        ax.legend(fontsize="small")
-    axs[-1].set_xlabel("time (s)")
-    fig.suptitle(r"Planar-quadrotor: $Y_{\Theta_j}(x)a_k$ versus true uncertainty")
-    fig.set_label("planar_quad_uncertainty_fit")
-
-    plt.tight_layout()
-    results_directory = Path(__file__).resolve().parent / "results"
-    results_directory.mkdir(exist_ok=True)
-    for figure in figures:
-        filename = results_directory / f"{figure.get_label()}.{file_format}"
-        figure.savefig(filename, format=file_format, dpi=300, bbox_inches="tight")
-    print(f"Saved {len(figures)} {file_format.upper()} figures to {results_directory}")
-    plt.show()
-
-    return figures
-
-
-def main(plot=True):
+def main():
     """Pretrain Algorithm 1 and compare controllers with online waypoint references."""
     K_pre = 200
     N_cal = 80
@@ -1035,7 +867,7 @@ def main(plot=True):
     )
 
     pretrained_olacp, pretraining_history = run_pretraining(
-        pretrain_system, olacp, config, plot=plot
+        pretrain_system, olacp, config, plot=True
     )
     pretrained_theta = pretrained_olacp.Theta.copy()
     pretrained_a_k = pretrained_olacp.a_k.copy()
@@ -1102,9 +934,6 @@ def main(plot=True):
             stream,
         )
     print(f"Saved results to {results_filename}")
-
-    if plot:
-        plot_craccm_results(results, desired_trajectories)
     return pretraining_history, desired_trajectories, results
 
 
