@@ -7,9 +7,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")
 from simulations.planar_quad.sim_planar_quad_craccm_olacp import plot_craccm_results
 
 if __name__ == "__main__":
-    results_filename = (
-        "./simulations/planar_quad/results/sim_planar_quad_craccm_results_2026_1017_020453_129620.pkl"
-    )
+    results_filename = "./simulations/planar_quad/results/sim_planar_quad_craccm_results.pkl"
     with open(results_filename, "rb") as f:
         data = pickle.load(f)
         results = data["results"]

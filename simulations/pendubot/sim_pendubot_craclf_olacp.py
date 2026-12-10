@@ -5,7 +5,6 @@ import os
 import pickle
 import sys
 import warnings
-from datetime import datetime
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -884,11 +883,10 @@ def main(plot=False):
     if pretrained_olacp.representation_update_index != pretrained_update_index:
         raise RuntimeError("A main simulation mutated the pretrained representation-update index")
 
-    timestamp = datetime.now().strftime("%Y_%m%d_%H%M%S_%f")
     results_directory = Path(__file__).resolve().parent / "results"
     results_directory.mkdir(exist_ok=True)
-    results_filename = results_directory / f"sim_pendubot_craclf_results_{timestamp}.pkl"
-    with results_filename.open("xb") as stream:
+    results_filename = results_directory / "sim_pendubot_craclf_results.pkl"
+    with results_filename.open("wb") as stream:
         pickle.dump(
             {
                 "config": config,

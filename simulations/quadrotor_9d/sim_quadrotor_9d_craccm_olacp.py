@@ -4,7 +4,6 @@ import copy
 import pickle
 import sys
 import time
-from datetime import datetime
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -1194,11 +1193,10 @@ def main(plot=True):
         label: result["desired_trajectory"] for label, result in results.items()
     }
 
-    timestamp = datetime.now().strftime("%Y_%m%d_%H%M%S_%f")
     results_directory = Path(__file__).resolve().parent / "results"
     results_directory.mkdir(exist_ok=True)
-    results_filename = results_directory / f"sim_quadrotor_9d_craccm_results_{timestamp}.pkl"
-    with results_filename.open("xb") as stream:
+    results_filename = results_directory / "sim_quadrotor_9d_craccm_results.pkl"
+    with results_filename.open("wb") as stream:
         pickle.dump(
             {
                 "config": config,

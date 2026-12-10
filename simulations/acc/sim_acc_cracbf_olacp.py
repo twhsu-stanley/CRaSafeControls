@@ -4,7 +4,6 @@ import copy
 import os
 import pickle
 import sys
-from datetime import datetime
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -953,7 +952,7 @@ def plot_cracbf_results(results, file_format="png"):
 
 def main(plot=False):
     """Run the controller settings and save results, optionally displaying plots."""
-    K_pre = 32
+    K_pre = 40
     N_cal = 30
     K = 12
     B = 4
@@ -1140,11 +1139,10 @@ def main(plot=False):
     if pretrained_olacp.representation_update_index != pretrained_update_index:
         raise RuntimeError("A main simulation mutated the pretrained representation-update index")
 
-    timestamp = datetime.now().strftime("%Y_%m%d_%H%M%S_%f")
     results_directory = Path(__file__).resolve().parent / "results"
     results_directory.mkdir(exist_ok=True)
-    results_filename = results_directory / f"sim_acc_cracbf_results_{timestamp}.pkl"
-    with results_filename.open("xb") as stream:
+    results_filename = results_directory / "sim_acc_cracbf_results.pkl"
+    with results_filename.open("wb") as stream:
         pickle.dump(
             {
                 "config": config,
