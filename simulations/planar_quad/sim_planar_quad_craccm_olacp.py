@@ -24,49 +24,6 @@ mass = 0.486
 grav = 9.81
 inertia = 0.00383
 
-def noise_fcn(t):
-    """Return the nonparametric part of the physical uncertainty"""
-    return np.array(
-        [
-            0.0,
-            0.0,
-            0.0,
-            0.04 * np.sin(2.0 * np.pi * 0.67 * t + 0.3),
-            0.03 * np.cos(2.0 * np.pi * 0.41 * t + 0.1),
-            0.0,
-        ]
-    )
-
-
-def true_uncertainty_fcn(x, t, schedule):
-    """Return true uncertainty w(t,x): wind-drag uncertainty + noise"""
-    _, _, phi, vx, vz, _ = np.asarray(x, dtype=float).reshape(PLANAR_QUAD.xdim)
-    schedule = np.asarray(schedule, dtype=float).reshape(2)
-    noise = noise_fcn(t)
-    if not np.all(np.isfinite(schedule)) or not np.all(np.isfinite(noise)):
-        raise ValueError("uncertainty schedules and noise must be finite")
-
-    wind_x, wind_z = schedule
-    beta_x = 0.015
-    beta_z = 0.03
-
-    v_rel_x = vx - wind_x * np.cos(phi) - wind_z * np.sin(phi)
-    v_rel_z = vz + wind_x * np.sin(phi) - wind_z * np.cos(phi)
-    force_w_x = -beta_x * v_rel_x * np.abs(v_rel_x)
-    force_w_z = -beta_z * v_rel_z * np.abs(v_rel_z)
-
-    return np.array(
-        [
-            0.0,
-            0.0,
-            0.0,
-            force_w_x / mass + noise[3],
-            force_w_z / mass + noise[4],
-            0.0,
-        ]
-    )
-
-
 def pretraining_control(x, t, config):
     """Return a stabilizing, persistently exciting two-rotor input"""
     px, pz, phi, vx, vz, phi_dot = np.asarray(x, dtype=float).reshape(6)
@@ -123,7 +80,7 @@ def run_pretraining(system, olacp, config, plot=True):
         return min(int(np.floor(max(float(t), 0.0) / interval_duration)), K_pre - 1)
 
     def true_uncertainty(x, t):
-        return true_uncertainty_fcn(x, t, schedule_values[:, schedule_index(t)])
+        return system.uncertainty_model(x, t, schedule_values[:, schedule_index(t)], mass)
 
     system.true_uncertainty_fcn = true_uncertainty
     system.set_representation(olacp.Theta)
@@ -333,7 +290,7 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         return min(int(np.floor(max(float(t), 0.0) / interval_duration)), K - 1)
 
     def true_uncertainty(x, t):
-        return true_uncertainty_fcn(x, t, schedule_values[:, schedule_index(t)])
+        return system.uncertainty_model(x, t, schedule_values[:, schedule_index(t)], mass)
 
     system.true_uncertainty_fcn = true_uncertainty
     online_olacp.clear_buffers()

@@ -227,6 +227,16 @@ class ACC(ControlAffineSystem):
         )
         return gradient
 
+    def uncertainty_model(
+        self, x, t, d0, wind_velocity, delta_lead_velocity, mass, drag_coefficients
+    ):
+        """Return the acceleration and gap-rate disturbances for the scheduled environment."""
+        v, z = np.asarray(x, dtype=float).reshape(self.xdim)[1:]
+        beta_1, beta_2, beta_3, beta_4 = drag_coefficients
+        wake = 1.0 - beta_3 * np.exp(-beta_4 * z)
+        drag = d0 + beta_1 * v + beta_2 * (v - wind_velocity) ** 2 * wake
+        return np.array([0.0, drag / mass, delta_lead_velocity])
+
     def true_uncertainty(self, x, t):
         uncertainty = np.asarray(self.true_uncertainty_fcn(x, t), dtype=float)
         if uncertainty.shape != (self.xdim,):

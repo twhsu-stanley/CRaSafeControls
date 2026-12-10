@@ -128,6 +128,29 @@ class PLANAR_QUAD(ControlAffineSystem):
             raise ValueError("Theta_hat must be finite")
         self.Theta_hat = Theta_hat.copy()
 
+    def uncertainty_model(self, x, t, wind_velocity, mass):
+        """Return body-axis quadratic drag and sinusoidal acceleration disturbances."""
+        _, _, phi, vx, vz, _ = np.asarray(x, dtype=float).reshape(self.xdim)
+        wind = np.asarray(wind_velocity, dtype=float).reshape(2)
+        noise = np.array([
+            0.04 * np.sin(2.0 * np.pi * 0.67 * t + 0.3),
+            0.03 * np.cos(2.0 * np.pi * 0.41 * t + 0.1),
+        ])
+        if not np.all(np.isfinite(wind)) or not np.all(np.isfinite(noise)):
+            raise ValueError("uncertainty schedules and noise must be finite")
+
+        wind_x, wind_z = wind
+        beta_x = 0.015
+        beta_z = 0.03
+        v_rel_x = vx - wind_x * np.cos(phi) - wind_z * np.sin(phi)
+        v_rel_z = vz + wind_x * np.sin(phi) - wind_z * np.cos(phi)
+        force_w_x = -beta_x * v_rel_x * np.abs(v_rel_x)
+        force_w_z = -beta_z * v_rel_z * np.abs(v_rel_z)
+
+        return np.array([
+            0.0, 0.0, 0.0, force_w_x / mass + noise[0], force_w_z / mass + noise[1], 0.0,
+        ])
+
     def true_uncertainty(self, x, t=0.0):
         """Return the true uncertainty. Set to zero by default"""
         x = np.asarray(x, dtype=float).reshape(self.xdim)

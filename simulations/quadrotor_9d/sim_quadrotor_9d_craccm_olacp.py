@@ -17,7 +17,6 @@ from geodesic_solver import GeodesicSolver
 from motion_planner import MotionPlanner
 from olacp import OLACP
 from systems.quadrotor_9d.quadrotor_9d import QUADROTOR_9D
-from simulations.quadrotor_9d.true_uncertainty import true_uncertainty_fcn
 
 
 def pretraining_control(system, x, t, config):
@@ -84,7 +83,7 @@ def run_pretraining(system, olacp, config, plot=True):
         phase = rng.uniform(0, 2 * np.pi)
 
         def true_uncertainty(x, t):
-            return true_uncertainty_fcn(x, t, wind, payload, phase, config["residual_scale"])
+            return system.uncertainty_model(x, t, wind, payload, phase, config["residual_scale"])
 
         system.true_uncertainty_fcn = true_uncertainty
         for interval_sample_index in range(I_length):
@@ -97,14 +96,21 @@ def run_pretraining(system, olacp, config, plot=True):
             xdot = system.dynamics(x, u, t)
             olacp.add_data_to_buffers(x, system.dynamics_nominal(x, u), xdot=xdot)
 
-            # Preserve the existing four-stage physical integration during pretraining.
-            k1 = system.dynamics(x, u, t)
-            k2 = system.dynamics(x + dt * k1 / 2, u, t + dt / 2)
-            k3 = system.dynamics(x + dt * k2 / 2, u, t + dt / 2)
-            k4 = system.dynamics(x + dt * k3, u, t + dt)
-            x = x + dt * (k1 + 2 * k2 + 2 * k3 + k4) / 6
+            next_time = (sample_index + 1) * dt
+            solution = solve_ivp(
+                lambda tau, state: system.dynamics(state, u, tau),
+                (t, next_time),
+                x,
+                method="RK45",
+                rtol=1e-7,
+                atol=1e-9,
+                t_eval=[next_time],
+            )
+            if not solution.success:
+                raise RuntimeError(solution.message)
+            x = solution.y[:, -1]
             if not np.all(np.isfinite(x)) or np.linalg.norm(x) > 100:
-                raise RuntimeError(f"Data collection diverged at t={t + dt}")
+                raise RuntimeError(f"Data collection diverged at t={next_time}")
 
         olacp.estimate_uncertainty(dt)
         olacp.fit_parameter(system.a_ub, system.a_lb)
@@ -313,7 +319,7 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
 
     def true_uncertainty(x, t):
         index = int(np.floor(max(float(t), 0.0) / interval_duration)) % wind_pattern.shape[1]
-        return true_uncertainty_fcn(
+        return system.uncertainty_model(
             x, t, wind_pattern[:, index], residual_scale=config["residual_scale"]
         )
 

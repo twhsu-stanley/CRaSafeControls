@@ -24,10 +24,7 @@ def run_pretraining(system, olacp, config, plot=True):
     interval_duration = config["interval_duration"]
     expected_score_count = min(len(olacp.S_cal) + K_pre, config["N_cal"])
     mass = config["mass"]
-    beta_1 = config["beta_1"]
-    beta_2 = config["beta_2"]
-    beta_3 = config["beta_3"]
-    beta_4 = config["beta_4"]
+    drag_coefficients = (config["beta_1"], config["beta_2"], config["beta_3"], config["beta_4"])
     desired_velocity = config["desired_velocity"]
     nominal_lead_velocity = config["nominal_lead_velocity"]
     u_min = config["u_min"]
@@ -44,15 +41,12 @@ def run_pretraining(system, olacp, config, plot=True):
     def schedule_index(t):
         return min(int(np.floor(max(float(t), 0.0) / interval_duration)), K_pre - 1)
 
-    def drag_force(x, d0, wind_velocity):
-        v, z = np.asarray(x, dtype=float).reshape(ACC.xdim)[1:]
-        wake = 1.0 - beta_3 * np.exp(-beta_4 * z)
-        return d0 + beta_1 * v + beta_2 * (v - wind_velocity) ** 2 * wake
-
     def true_uncertainty(x, t):
         index = schedule_index(t)
-        drag = drag_force(x, d0_schedule[index], wind_schedule[index])
-        return np.array([0.0, drag / mass, delta_lead_schedule[index]])
+        return system.uncertainty_model(
+            x, t, d0_schedule[index], wind_schedule[index], delta_lead_schedule[index],
+            mass, drag_coefficients,
+        )
 
     def expert_control(x, t):
         x = np.asarray(x, dtype=float).reshape(ACC.xdim)
@@ -263,10 +257,7 @@ def run_cracbf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     dt = config["dt"]
     interval_duration = config["interval_duration"]
     mass = config["mass"]
-    beta_1 = config["beta_1"]
-    beta_2 = config["beta_2"]
-    beta_3 = config["beta_3"]
-    beta_4 = config["beta_4"]
+    drag_coefficients = (config["beta_1"], config["beta_2"], config["beta_3"], config["beta_4"])
     nominal_lead_velocity = config["nominal_lead_velocity"]
     lead_velocity_scale = config["lead_velocity_scale"]
     u_min = config["u_min"]
@@ -304,15 +295,12 @@ def run_cracbf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     def schedule_index(t):
         return min(int(np.floor(max(float(t), 0.0) / interval_duration)), K - 1)
 
-    def drag_force(x, d0, wind_velocity):
-        v, z = np.asarray(x, dtype=float).reshape(ACC.xdim)[1:]
-        wake = 1.0 - beta_3 * np.exp(-beta_4 * z)
-        return d0 + beta_1 * v + beta_2 * (v - wind_velocity) ** 2 * wake
-
     def true_uncertainty(x, t):
         index = schedule_index(t)
-        drag = drag_force(x, d0_schedule[index], wind_schedule[index])
-        return np.array([0.0, drag / mass, delta_lead_schedule[index]])
+        return system.uncertainty_model(
+            x, t, d0_schedule[index], wind_schedule[index], delta_lead_schedule[index],
+            mass, drag_coefficients,
+        )
 
     online_olacp.clear_buffers()
     if online_olacp._representation_intervals:

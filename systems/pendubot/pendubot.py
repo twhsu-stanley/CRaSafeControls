@@ -273,12 +273,12 @@ class Pendubot(ControlAffineSystem):
         self.Theta_hat = Theta_hat.copy()
         self._invalidate_riccati_cache()
 
-    def wind_torque(self, x, t=0.0):
+    def wind_torque(self, x, t=0.0, *, wind_velocity=None):
         """Return the generalized torque from wind acting on link one"""
         q1, _, q1_dot, _ = np.asarray(x, dtype=float).reshape(self.xdim)
-        wind_velocity = np.asarray(
-            self.wind_velocity_fcn(t), dtype=float
-        ).reshape(2)
+        if wind_velocity is None:
+            wind_velocity = self.wind_velocity_fcn(t)
+        wind_velocity = np.asarray(wind_velocity, dtype=float).reshape(2)
         relative_velocity = np.array(
             [
                 wind_velocity[0]
@@ -301,6 +301,17 @@ class Pendubot(ControlAffineSystem):
         """Return the unknown physical input that trims the upright state"""
         return -float(self.wind_torque(np.zeros(self.xdim), t)[0])
 
+    def uncertainty_model(self, x, t, wind_velocity):
+        """Return the gravity, damping, and scheduled wind acceleration mismatch."""
+        q, q_dot = x[:2], x[2:]
+        generalized_mismatch = (
+            (self.damping - self.true_damping) * q_dot
+            + (self.true_grav - self.grav) * self.gravity_shape(q)
+            + self.wind_torque(x, t, wind_velocity=wind_velocity)
+        )
+        acceleration_mismatch = np.linalg.solve(self.mass_matrix(q), generalized_mismatch)
+        return np.hstack((np.zeros(2), acceleration_mismatch))
+
     def true_uncertainty(self, x, t=0.0):
         """Return the damping, gravity, and wind acceleration mismatch"""
         x = np.asarray(x, dtype=float).reshape(self.xdim)
@@ -309,16 +320,7 @@ class Pendubot(ControlAffineSystem):
                 self.true_uncertainty_fcn(x, t), dtype=float
             )
         else:
-            q, q_dot = x[:2], x[2:]
-            generalized_mismatch = (
-                (self.damping - self.true_damping) * q_dot
-                + (self.true_grav - self.grav) * self.gravity_shape(q)
-                + self.wind_torque(x, t)
-            )
-            acceleration_mismatch = np.linalg.solve(
-                self.mass_matrix(q), generalized_mismatch
-            )
-            uncertainty = np.hstack((np.zeros(2), acceleration_mismatch))
+            uncertainty = self.uncertainty_model(x, t, self.wind_velocity_fcn(t))
 
         if uncertainty.shape != (self.xdim,):
             raise ValueError(
