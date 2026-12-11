@@ -121,8 +121,8 @@ def plot_cracbf_results(results, file_format="png", *, config=None):
                 result["t"],
                 result["quantile_hist"],
                 where="post",
-                color=color,
-                linestyle=":",
+                color="tab:orange",
+                linestyle="-",
                 label=r"$Q_k$",
             )
             axs[1].step(times, result["delta_hist"], where="post", color=color)
