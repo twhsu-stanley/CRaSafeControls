@@ -188,15 +188,16 @@ def plot_cracbf_results(results, file_format="png", *, config=None):
         color = color_map[label]
         axs[0].plot(result["t"], result["nu_hist"], color=color, label=label)
         axs[1].plot(result["t"], result["rho_hist"], color=color, label=label)
+        residual = result["fitted_uncertainty_hist"] - result["true_uncertainty_hist"]
         axs[2].semilogy(
             result["t"],
-            np.maximum(result["prediction_error_hist"], 1e-16),
+            np.maximum(np.sum(residual**2, axis=1), 1e-16),
             color=color,
             label=label,
         )
     axs[0].set_ylabel("nu(rho)")
     axs[1].set_ylabel("rho")
-    axs[2].set_ylabel("squared prediction error")
+    axs[2].set_ylabel("squared uncertainty fitting error")
     axs[2].set_xlabel("time (s)")
     for ax in axs:
         ax.set_xlim(0.0, maximum_time)

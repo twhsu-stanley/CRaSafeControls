@@ -1,17 +1,11 @@
 """Load and plot one saved nine-state quadrotor experiment."""
 
-import os
 import pickle
-import sys
 from pathlib import Path
 from pprint import pformat
 
 import matplotlib.pyplot as plt
 import numpy as np
-
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
-
-from simulations.quadrotor_9d.sim_quadrotor_9d_craccm_olacp import build_waypoint_cost_guide
 
 
 def plot_craccm_results(
@@ -61,13 +55,6 @@ def plot_craccm_results(
     interval_duration = config.get("interval_duration") if config is not None else None
     if interval_duration is None and waypoint_times is not None and len(waypoint_times) > 1:
         interval_duration = waypoint_times[1] - waypoint_times[0]
-    position_guide = reference.get("position_guide_hist")
-    if (
-        position_guide is None and waypoints is not None and interval_duration is not None
-        and config is not None and "position_guide" in config
-    ):
-        guide = build_waypoint_cost_guide(waypoints, interval_duration, config)
-        position_guide = guide(reference_times).T
     state_labels = (
         "x (m)",
         "y (m)",
@@ -170,9 +157,6 @@ def plot_craccm_results(
             reference_ax.plot(
                 result["t"], desired_histories[label][:, i], color=color_map[label], label=label
             )
-        if position_guide is not None:
-            guide_component = position_guide[:, i]
-            reference_ax.plot(reference_times, guide_component, "k:", label="position cost guide")
         if waypoints is not None and waypoint_times is not None:
             reference_ax.plot(
                 waypoint_times, waypoints[:, i], "ko", markersize=3, label="waypoints"

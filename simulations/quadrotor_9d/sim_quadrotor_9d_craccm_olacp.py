@@ -73,7 +73,6 @@ def run_pretraining(system, olacp, config, plot=True):
     theta_hist[0] = olacp.Theta
     score_hist = np.zeros(K_pre)
     total_uncertainty_score_hist = np.zeros(K_pre)
-    prediction_error_hist = np.full(len(t_pre), np.nan)
     true_uncertainty_hist = np.full((len(t_pre), system.xdim), np.nan)
     fitted_uncertainty_hist = np.full((len(t_pre), system.xdim), np.nan)
 
@@ -101,28 +100,28 @@ def run_pretraining(system, olacp, config, plot=True):
             xdot = system.dynamics(x, u, t)
             olacp.add_data_to_buffers(x, system.dynamics_nominal(x, u), xdot=xdot)
 
-            next_time = (sample_index + 1) * dt
-            solution = solve_ivp(
-                lambda tau, state: system.dynamics(state, u, tau),
-                (t, next_time),
-                x,
-                method="RK45",
-                rtol=1e-7,
-                atol=1e-9,
-                t_eval=[next_time],
-            )
-            if not solution.success:
-                raise RuntimeError(solution.message)
-            x = solution.y[:, -1]
-            if not np.all(np.isfinite(x)) or np.linalg.norm(x) > 100:
-                raise RuntimeError(f"Data collection diverged at t={next_time}")
+            if sample_index < len(t_pre) - 1:
+                next_time = t_pre[sample_index + 1]
+                solution = solve_ivp(
+                    lambda tau, state: system.dynamics(state, u, tau),
+                    (t, next_time),
+                    x,
+                    method="RK45",
+                    rtol=1e-7,
+                    atol=1e-9,
+                    t_eval=[next_time],
+                )
+                if not solution.success:
+                    raise RuntimeError(solution.message)
+                x = solution.y[:, -1]
+                if not np.all(np.isfinite(x)) or np.linalg.norm(x) > 100:
+                    raise RuntimeError(f"Data collection diverged at t={next_time}")
 
         olacp.estimate_uncertainty(dt)
         olacp.fit_parameter(system.a_ub, system.a_lb)
         score = float(olacp.compute_score(olacp.a_k))
         interval_true = np.asarray(olacp._w_buffer, dtype=float)
         interval_fitted = np.asarray([Y_t @ olacp.a_k for Y_t in olacp._Y_buffer])
-        interval_error = np.sum((interval_fitted - interval_true) ** 2, axis=1)
         olacp.append_score(score)
         representation_update = olacp.update_representation()
         if representation_update is not None:
@@ -131,7 +130,6 @@ def run_pretraining(system, olacp, config, plot=True):
         interval_start = interval_index * I_length
         interval_slice = slice(interval_start, interval_start + I_length)
         a_k_hist[interval_slice] = olacp.a_k
-        prediction_error_hist[interval_slice] = interval_error
         true_uncertainty_hist[interval_slice] = interval_true
         fitted_uncertainty_hist[interval_slice] = interval_fitted
         score_hist[interval_index] = score
@@ -149,6 +147,7 @@ def run_pretraining(system, olacp, config, plot=True):
         )
 
     quantile = olacp.compute_quantile()
+    uncertainty_fitting_error = np.sum((fitted_uncertainty_hist - true_uncertainty_hist)**2, axis=1)
     history = {
         "t": t_pre,
         "x_hist": x_hist,
@@ -157,7 +156,7 @@ def run_pretraining(system, olacp, config, plot=True):
         "theta_hist": theta_hist,
         "score_hist": score_hist,
         "total_uncertainty_score_hist": total_uncertainty_score_hist,
-        "prediction_error_hist": prediction_error_hist,
+        "uncertainty_fitting_error": uncertainty_fitting_error,
         "true_uncertainty_hist": true_uncertainty_hist,
         "fitted_uncertainty_hist": fitted_uncertainty_hist,
         "uncertainty_schedule_values": schedule_values,
@@ -241,9 +240,9 @@ def run_pretraining(system, olacp, config, plot=True):
         )
 
         fig, ax = plt.subplots(figsize=(8, 4))
-        ax.semilogy(t_pre, np.maximum(prediction_error_hist, 1e-16))
+        ax.semilogy(t_pre, np.maximum(uncertainty_fitting_error, 1e-16))
         ax.set_xlabel("time (s)")
-        ax.set_ylabel("squared prediction error")
+        ax.set_ylabel("squared uncertainty fitting error")
         ax.grid(True)
         fig.savefig(
             results_directory / "quadrotor_9d_pretraining_prediction_loss.png",
@@ -348,7 +347,7 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     I_length = config["I_length"]
     dt = config["dt"]
     t_full = np.arange(K * I_length, dtype=float) * dt
-    t_hist = np.arange(len(t_full) + 1, dtype=float) * dt
+    t_hist = t_full.copy()
     run_label = label or (
         f"{'ACP' if use_cp else 'No ACP'} + {'adaptive' if use_adaptive else 'non-adaptive'}"
     )
@@ -416,8 +415,7 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         system.dW_dai_fcn,
     )
 
-    control_sample_count = len(t_full)
-    sample_count = control_sample_count + 1  # Leave space for an early-stop terminal sample.
+    sample_count = len(t_full)
     x_hist = np.zeros((sample_count, system.xdim))
     x_d_hist = np.zeros_like(x_hist)
     u_hist = np.full((sample_count, system.udim), np.nan)
@@ -436,9 +434,6 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     mpc_replan_hist = np.zeros(sample_count, dtype=bool)
     mpc_iterations_hist = np.full(sample_count, np.nan)
     mpc_horizon_steps_hist = np.full(sample_count, np.nan)
-    reference_times = [0.0]
-    reference_states = [x_d.copy()]
-    reference_inputs = []
     interval_times = []
     score_hist = []
     delta_hist = []
@@ -467,8 +462,6 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         if use_cp:
             quantile_hist[index] = system.cp_quantile
         theta_hist[index] = system.Theta_hat
-        if np.all(np.isfinite(terminal_x)):
-            true_uncertainty_hist[index] = system.true_uncertainty(terminal_x, sample_time)
         return terminal_x, terminal_a_hat, terminal_rho, terminal_x_d
 
     def dynamics_with_reference(tau, state, held_u, held_u_d):
@@ -513,7 +506,6 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         mpc_horizon_steps_hist[sample_index] = planner.last_mpc_stats["horizon_steps"]
         input_index = (sample_index - plan_start_step) // int(round(mpc_dt / dt))
         u_d = predicted_inputs[:, input_index].copy()
-        reference_inputs.append(u_d.copy())
         x_hist[sample_index] = x
         x_d_hist[sample_index] = x_d
         a_hat_hist[sample_index] = a_hat
@@ -538,62 +530,61 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         energy_hist[sample_index] = system.Erem
         slack_hist[sample_index] = float(slack)
         xdot = system.dynamics(x, u, t)
-        online_olacp.add_data_to_buffers(x, system.dynamics_nominal(x, u), xdot=xdot)
+        xdot_nom = system.dynamics_nominal(x, u)
+        online_olacp.add_data_to_buffers(x, xdot_nom, xdot=xdot)
+        true_uncertainty_hist[sample_index] = xdot - xdot_nom
 
-        next_time = (sample_index + 1) * dt
-        solution = solve_ivp(
-            lambda tau, state: dynamics_with_reference(tau, state, u, u_d),
-            (t, next_time),
-            x_ext,
-            method="RK45",
-            rtol=1e-7,
-            atol=1e-9,
-            t_eval=[next_time],
-            events=rho_divergence_event if use_adaptive else None,
-        )
-        if use_adaptive and solution.t_events[0].size:
-            x_ext = solution.y_events[0][-1]
-            status = "diverged"
-            failure_reason = "rho_divergence"
-            failure_time = float(solution.t_events[0][-1])
-            failure_rho = float(x_ext[rho_index])
-            last_sample_index = sample_index + 1
-            x, a_hat, rho, x_d = record_terminal_sample(
-                last_sample_index, failure_time, x_ext, u, u_d, slack
+        if sample_index < len(t_full) - 1:
+            next_time = t_full[sample_index + 1]
+            solution = solve_ivp(
+                lambda tau, state: dynamics_with_reference(tau, state, u, u_d),
+                (t, next_time),
+                x_ext,
+                method="RK45",
+                rtol=1e-7,
+                atol=1e-9,
+                t_eval=[next_time],
+                events=rho_divergence_event if use_adaptive else None,
             )
-            reference_times.append(failure_time)
-            reference_states.append(x_d.copy())
-            break
-        if not solution.success:
-            raise RuntimeError(
-                f"{run_label}: extended dynamics failed at t={t:.3f}: {solution.message}"
-            )
-        x_ext = solution.y[:, -1]
-        x = x_ext[: system.xdim]
-        a_hat = x_ext[system.xdim : rho_index]
-        rho = float(x_ext[rho_index])
-        x_d = x_ext[adaptive_state_size:]
-        reference_times.append(next_time)
-        reference_states.append(x_d.copy())
-
-        rho_diverged = not np.isfinite(rho) or abs(rho) >= rho_divergence_threshold
-        state_is_finite = np.all(np.isfinite(x_ext))
-        state_norm_diverged = np.linalg.norm(x) > config["x_norm_divergence_threshold"]
-        if rho_diverged or not state_is_finite or state_norm_diverged:
-            status = "diverged"
-            failure_time = next_time
-            failure_rho = rho
-            if rho_diverged:
+            if use_adaptive and solution.t_events[0].size:
+                x_ext = solution.y_events[0][-1]
+                status = "diverged"
                 failure_reason = "rho_divergence"
-            elif not state_is_finite:
-                failure_reason = "nonfinite_extended_state"
-            else:
-                failure_reason = "state_norm"
-            last_sample_index = sample_index + 1
-            x, a_hat, rho, x_d = record_terminal_sample(
-                last_sample_index, failure_time, x_ext, u, u_d, slack
-            )
-            break
+                failure_time = float(solution.t_events[0][-1])
+                failure_rho = float(x_ext[rho_index])
+                last_sample_index = sample_index + 1
+                x, a_hat, rho, x_d = record_terminal_sample(
+                    last_sample_index, failure_time, x_ext, u, u_d, slack
+                )
+                break
+            if not solution.success:
+                raise RuntimeError(
+                    f"{run_label}: extended dynamics failed at t={t:.3f}: {solution.message}"
+                )
+            x_ext = solution.y[:, -1]
+            x = x_ext[: system.xdim]
+            a_hat = x_ext[system.xdim : rho_index]
+            rho = float(x_ext[rho_index])
+            x_d = x_ext[adaptive_state_size:]
+
+            rho_diverged = not np.isfinite(rho) or abs(rho) >= rho_divergence_threshold
+            state_is_finite = np.all(np.isfinite(x_ext))
+            state_norm_diverged = np.linalg.norm(x) > config["x_norm_divergence_threshold"]
+            if rho_diverged or not state_is_finite or state_norm_diverged:
+                status = "diverged"
+                failure_time = next_time
+                failure_rho = rho
+                if rho_diverged:
+                    failure_reason = "rho_divergence"
+                elif not state_is_finite:
+                    failure_reason = "nonfinite_extended_state"
+                else:
+                    failure_reason = "state_norm"
+                last_sample_index = sample_index + 1
+                x, a_hat, rho, x_d = record_terminal_sample(
+                    last_sample_index, failure_time, x_ext, u, u_d, slack
+                )
+                break
 
         if (sample_index + 1) % I_length == 0:
             online_olacp.estimate_uncertainty(dt)
@@ -607,18 +598,25 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
                 delta_hist.append(online_olacp.delta)
                 miscoverage_hist.append(miscoverage)
                 system.cp_quantile = online_olacp.compute_quantile()
-            interval_true = np.asarray(online_olacp._w_buffer, dtype=float)
-            interval_fitted = np.asarray([Y_t @ online_olacp.a_k for Y_t in online_olacp._Y_buffer])
-            representation_update = online_olacp.update_representation() if use_adaptive else None
             interval_start = sample_index - I_length + 1
             interval_slice = slice(interval_start, sample_index + 1)
-            a_k_hist[interval_slice] = online_olacp.a_k
-            true_uncertainty_hist[interval_slice] = interval_true
-            fitted_uncertainty_hist[interval_slice] = interval_fitted
+            if use_adaptive:
+                interval_fitted = np.asarray(
+                    [Y_t @ online_olacp.a_k for Y_t in online_olacp._Y_buffer]
+                )
+                a_k_hist[interval_slice] = online_olacp.a_k
+                fitted_uncertainty_hist[interval_slice] = interval_fitted
+
+            representation_update = online_olacp.update_representation() if use_adaptive else None
             interval_times.append(t)
             if representation_update is not None:
                 system.set_representation(representation_update["Theta"])
             online_olacp.clear_buffers()
+
+    if status != "completed" and np.all(np.isfinite(x_hist[last_sample_index])):
+        true_uncertainty_hist[last_sample_index] = system.true_uncertainty(
+            x_hist[last_sample_index], t_hist[last_sample_index]
+        )
 
     used_slice = slice(0, last_sample_index + 1)
     t = t_hist[used_slice]
@@ -636,21 +634,19 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     theta_hist = theta_hist[used_slice]
     true_uncertainty_hist = true_uncertainty_hist[used_slice]
     fitted_uncertainty_hist = fitted_uncertainty_hist[used_slice]
+    uncertainty_fitting_error = np.sum((fitted_uncertainty_hist - true_uncertainty_hist)**2, axis=1)
     mpc_solve_time_hist = mpc_solve_time_hist[used_slice]
     mpc_replan_hist = mpc_replan_hist[used_slice]
     mpc_iterations_hist = mpc_iterations_hist[used_slice]
     mpc_horizon_steps_hist = mpc_horizon_steps_hist[used_slice]
 
-    reference_times = np.asarray(reference_times)
-    reference_states = np.asarray(reference_states).T
-    reference_inputs = np.asarray(reference_inputs).T
     waypoint_times = interval_duration * np.arange(K + 1)
     desired_trajectory = {
         "mode": "certainty_equivalent_dynamics_mpc",
-        "t_x": reference_times,
-        "t_u": reference_times[:-1],
-        "x_d": reference_states,
-        "u_d": reference_inputs,
+        "t_x": t,
+        "t_u": t[:-1],
+        "x_d": x_d_hist.T,
+        "u_d": u_d_hist[:-1].T,
         "waypoints": waypoints.copy(),
         "waypoint_times": waypoint_times,
         "mpc_horizon": mpc_horizon,
@@ -694,6 +690,7 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         "nu_hist": nu_hist,
         "quantile_hist": quantile_hist,
         "theta_hist": theta_hist,
+        "uncertainty_fitting_error": uncertainty_fitting_error,
         "true_uncertainty_hist": true_uncertainty_hist,
         "fitted_uncertainty_hist": fitted_uncertainty_hist,
         "interval_times": np.asarray(interval_times),
@@ -938,6 +935,7 @@ def main():
             {
                 "config": config,
                 "base_params": base_params,
+                "pretraining_history": pretraining_history,
                 "desired_trajectories": desired_trajectories,
                 "results": results,
             },

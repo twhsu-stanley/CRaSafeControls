@@ -81,7 +81,6 @@ def run_pretraining(system, olacp, config, plot=True):
     theta_hist[0] = olacp.Theta
     score_hist = np.zeros(K_pre)
     total_uncertainty_score_hist = np.zeros(K_pre)
-    prediction_error_hist = np.full(len(t_pre), np.nan)
     true_uncertainty_hist = np.full((len(t_pre), system.xdim), np.nan)
     fitted_uncertainty_hist = np.full((len(t_pre), system.xdim), np.nan)
 
@@ -121,7 +120,6 @@ def run_pretraining(system, olacp, config, plot=True):
         score = float(olacp.compute_score(olacp.a_k))
         interval_true = np.asarray(olacp._w_buffer, dtype=float)
         interval_fitted = np.asarray([Y_t @ olacp.a_k for Y_t in olacp._Y_buffer])
-        interval_error = np.sum((interval_fitted - interval_true) ** 2, axis=1)
         olacp.append_score(score)
         representation_update = olacp.update_representation()
         if representation_update is not None:
@@ -130,7 +128,6 @@ def run_pretraining(system, olacp, config, plot=True):
         interval_start = interval_index * I_length
         interval_slice = slice(interval_start, interval_start + I_length)
         a_k_hist[interval_slice] = olacp.a_k
-        prediction_error_hist[interval_slice] = interval_error
         true_uncertainty_hist[interval_slice] = interval_true
         fitted_uncertainty_hist[interval_slice] = interval_fitted
         score_hist[interval_index] = score
@@ -167,6 +164,7 @@ def run_pretraining(system, olacp, config, plot=True):
     if np.max(u_hist) > u_max + 1e-6:
         raise RuntimeError("The expert pretraining input exceeded its upper bound")
 
+    uncertainty_fitting_error = np.sum((fitted_uncertainty_hist - true_uncertainty_hist)**2, axis=1)
     history = {
         "t": t_pre,
         "x_hist": x_hist,
@@ -178,7 +176,7 @@ def run_pretraining(system, olacp, config, plot=True):
         "theta_hist": theta_hist,
         "score_hist": score_hist,
         "total_uncertainty_score_hist": total_uncertainty_score_hist,
-        "prediction_error_hist": prediction_error_hist,
+        "uncertainty_fitting_error": uncertainty_fitting_error,
         "true_uncertainty_hist": true_uncertainty_hist,
         "fitted_uncertainty_hist": fitted_uncertainty_hist,
         "d0_schedule": d0_schedule,
@@ -235,8 +233,8 @@ def run_pretraining(system, olacp, config, plot=True):
         )
 
         fig, ax = plt.subplots(1, 1, figsize=(8, 6))
-        ax.semilogy(t_pre, np.maximum(prediction_error_hist, 1e-16), label="pretraining")
-        ax.set_ylabel("squared prediction error")
+        ax.semilogy(t_pre, np.maximum(uncertainty_fitting_error, 1e-16), label="pretraining")
+        ax.set_ylabel("squared uncertainty fitting error")
         ax.set_xlabel("time (s)")
         ax.grid(True)
         ax.legend()
@@ -325,8 +323,10 @@ def run_cracbf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         raise RuntimeError("The online loss-gradient callback is bound to the wrong ACC object")
     system.uncertainty_schedule = uncertainty_schedule
     system.set_representation(online_olacp.Theta)
+    initial_quantile = None
     if use_cp:
-        system.cp_quantile = online_olacp.compute_quantile()
+        initial_quantile = online_olacp.compute_quantile()
+        system.cp_quantile = initial_quantile
     else:
         online_olacp.S_cal.clear()
         online_olacp.Q_k = None
@@ -353,7 +353,6 @@ def run_cracbf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     nu_hist = np.zeros(len(t_full))
     quantile_hist = np.zeros(len(t_full) if use_cp else 0)
     theta_hist = np.zeros((len(t_full),) + online_olacp.Theta.shape)
-    prediction_error_hist = np.full(len(t_full), np.nan)
     true_uncertainty_hist = np.full((len(t_full), system.xdim), np.nan)
     fitted_uncertainty_hist = np.full_like(true_uncertainty_hist, np.nan if use_adaptive else 0.0)
 
@@ -444,9 +443,10 @@ def run_cracbf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
             ) from error
         u_ref_hist[sample_index] = u_ref.item()
         u_hist[sample_index] = u.item()
-        online_olacp.add_data_to_buffers(
-            x, system.dynamics_nominal(x, u), xdot=system.dynamics(x, u, t)
-        )
+        xdot = system.dynamics(x, u, t)
+        xdot_nom = system.dynamics_nominal(x, u)
+        online_olacp.add_data_to_buffers(x, xdot_nom, xdot=xdot)
+        true_uncertainty_hist[sample_index] = xdot - xdot_nom
 
         if sample_index < len(t_full) - 1:
             solution = solve_ivp(
@@ -512,17 +512,17 @@ def run_cracbf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
                     f"Q_used={quantile_hist[sample_index]:.3e}, "
                     f"delta_next={online_olacp.delta:.3f}, miscoverage={miscoverage}"
                 )
-            interval_true = np.asarray(online_olacp._w_buffer, dtype=float)
-            interval_fitted = np.asarray([Y_t @ online_olacp.a_k for Y_t in online_olacp._Y_buffer])
-            interval_error = np.sum((interval_fitted - interval_true) ** 2, axis=1)
-            representation_update = online_olacp.update_representation() if use_adaptive else None
             interval_start = sample_index - I_length + 1
             interval_slice = slice(interval_start, sample_index + 1)
+            if use_adaptive:
+                interval_fitted = np.asarray(
+                    [Y_t @ online_olacp.a_k for Y_t in online_olacp._Y_buffer]
+                )
+                a_k_hist[interval_slice] = online_olacp.a_k
+                fitted_uncertainty_hist[interval_slice] = interval_fitted
+
+            representation_update = online_olacp.update_representation() if use_adaptive else None
             system.a_true = online_olacp.a_k.copy()
-            a_k_hist[interval_slice] = online_olacp.a_k
-            prediction_error_hist[interval_slice] = interval_error
-            true_uncertainty_hist[interval_slice] = interval_true
-            fitted_uncertainty_hist[interval_slice] = interval_fitted
             interval_z_b = np.empty(I_length)
             for local_index, history_index in enumerate(range(interval_start, sample_index + 1)):
                 a_tilde = a_hat_hist[history_index] - system.a_true
@@ -538,47 +538,18 @@ def run_cracbf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
                 system.set_representation(representation_update["Theta"])
             online_olacp.clear_buffers()
 
-    termination_index = last_sample_index if status != "completed" else None
-    if termination_index is not None:
-        if status == "diverged":
-            partial_start = max(termination_index - 1, 0) // I_length * I_length
-        else:
-            partial_start = termination_index // I_length * I_length
-        buffered_count = termination_index - partial_start
-        buffer_lengths = (
-            len(online_olacp._x_buffer),
-            len(online_olacp._xdot_buffer),
-            len(online_olacp._xdot_nom_buffer),
-            len(online_olacp._Y_buffer),
+    if status != "completed" and np.all(np.isfinite(x_hist[last_sample_index])):
+        true_uncertainty_hist[last_sample_index] = system.true_uncertainty(
+            x_hist[last_sample_index], t_hist[last_sample_index]
         )
-        if any(length != buffered_count for length in buffer_lengths):
-            raise RuntimeError(
-                f"{run_label}: partial Algorithm 1 buffers have lengths {buffer_lengths}"
-            )
-        partial_true = [
-            np.asarray(xdot) - np.asarray(xdot_nom)
-            for xdot, xdot_nom in zip(
-                online_olacp._xdot_buffer, online_olacp._xdot_nom_buffer
-            )
-        ]
-        partial_Y = [np.asarray(Y_t) for Y_t in online_olacp._Y_buffer]
-        termination_state = x_hist[termination_index]
-        termination_time = t_hist[termination_index]
-        partial_true.append(system.true_uncertainty(termination_state, termination_time))
-        partial_Y.append(system.Y(termination_state))
-        partial_true = np.asarray(partial_true)
-        partial_fitted_a = online_olacp.a_k.copy()
-        partial_fitted = np.asarray([Y_t @ partial_fitted_a for Y_t in partial_Y])
-        partial_error = np.sum((partial_fitted - partial_true) ** 2, axis=1)
-        partial_stop = termination_index + 1
+
+    if status != "completed":
+        partial_start = len(interval_times) * I_length
+        partial_stop = last_sample_index + 1
         partial_slice = slice(partial_start, partial_stop)
-        a_k_hist[partial_slice] = partial_fitted_a
-        true_uncertainty_hist[partial_slice] = partial_true
-        fitted_uncertainty_hist[partial_slice] = partial_fitted
-        prediction_error_hist[partial_slice] = partial_error
         partial_z_b = np.empty(partial_stop - partial_start)
         for local_index, history_index in enumerate(range(partial_start, partial_stop)):
-            a_tilde = a_hat_hist[history_index] - partial_fitted_a
+            a_tilde = a_hat_hist[history_index] - online_olacp.a_k
             partial_z_b[local_index] = nu_hist[history_index] * h_hist[history_index]
             partial_z_b[local_index] -= 0.5 * a_tilde @ gamma_cbf_inv @ a_tilde
         z_b_hist[partial_slice] = partial_z_b
@@ -604,9 +575,9 @@ def run_cracbf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     nu_hist = nu_hist[:sample_count]
     quantile_hist = quantile_hist[:sample_count]
     theta_hist = theta_hist[:sample_count]
-    prediction_error_hist = prediction_error_hist[:sample_count]
     true_uncertainty_hist = true_uncertainty_hist[:sample_count]
     fitted_uncertainty_hist = fitted_uncertainty_hist[:sample_count]
+    uncertainty_fitting_error = np.sum((fitted_uncertainty_hist - true_uncertainty_hist)**2, axis=1)
     interval_times = np.asarray(interval_times)
     score_hist = np.asarray(score_hist)
     delta_hist = np.asarray(delta_hist)
@@ -643,9 +614,12 @@ def run_cracbf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         raise RuntimeError(f"{run_label}: unexpected number of completed intervals")
     if not np.allclose(system.Theta_hat, online_olacp.Theta):
         raise RuntimeError(f"{run_label}: OLACP representation was not propagated to the ACC")
-    for history in (prediction_error_hist, true_uncertainty_hist, fitted_uncertainty_hist):
-        if np.any(~np.isfinite(history)):
-            raise RuntimeError(f"{run_label}: an uncertainty history is incomplete")
+    fitted_count = expected_intervals * I_length if use_adaptive else sample_count
+    if not np.all(np.isfinite(true_uncertainty_hist)) or any(
+        not np.all(np.isfinite(history[:fitted_count]))
+        for history in (uncertainty_fitting_error, fitted_uncertainty_hist)
+    ):
+        raise RuntimeError(f"{run_label}: an uncertainty history is incomplete")
 
     activation = np.clip(u_ref_hist, u_min, u_max) - u_hist > 1e-3
     activation_indices = np.flatnonzero(activation)
@@ -686,6 +660,7 @@ def run_cracbf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         "label": run_label,
         "use_cp": bool(use_cp),
         "use_adaptive": bool(use_adaptive),
+        "initial_quantile": initial_quantile,
         "initial_state": initial_state,
         "t": t,
         "x_hist": x_hist,
@@ -703,7 +678,7 @@ def run_cracbf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         "nu_hist": nu_hist,
         "quantile_hist": quantile_hist,
         "theta_hist": theta_hist,
-        "prediction_error_hist": prediction_error_hist,
+        "uncertainty_fitting_error": uncertainty_fitting_error,
         "true_uncertainty_hist": true_uncertainty_hist,
         "fitted_uncertainty_hist": fitted_uncertainty_hist,
         "interval_times": interval_times,

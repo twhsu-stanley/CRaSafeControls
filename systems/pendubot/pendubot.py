@@ -72,14 +72,6 @@ class Pendubot(ControlAffineSystem):
             params.get("L_w", 0.5 * self.length_1)
         )
         self.drag_coefficient = float(params.get("c_w", 0.0))
-        self.wind_velocity_fcn = params.get(
-            "wind_velocity", lambda t: np.zeros(2)
-        )
-        if not callable(self.wind_velocity_fcn):
-            wind_velocity = np.asarray(
-                self.wind_velocity_fcn, dtype=float
-            ).reshape(2)
-            self.wind_velocity_fcn = lambda t: wind_velocity
 
         positive_parameters = {
             "m1": self.mass_1,
@@ -266,14 +258,9 @@ class Pendubot(ControlAffineSystem):
         self.Theta_hat = Theta_hat.copy()
         self._invalidate_riccati_cache()
 
-    def wind_torque(self, x, t=0.0, *, wind_velocity=None):
+    def wind_torque(self, x, wind_velocity):
         """Return the generalized torque from wind acting on link one"""
         q1, _, q1_dot, _ = np.asarray(x, dtype=float).reshape(self.xdim)
-        if wind_velocity is None:
-            if self.uncertainty_schedule is None:
-                wind_velocity = self.wind_velocity_fcn(t)
-            else:
-                wind_velocity = self.uncertainty_schedule(t)["wind_velocity"]
         wind_velocity = np.asarray(wind_velocity, dtype=float).reshape(2)
         relative_velocity = np.array(
             [
@@ -293,20 +280,13 @@ class Pendubot(ControlAffineSystem):
         )
         return np.array([actuated_torque, 0.0])
 
-    def true_trim_input(self, t=0.0):
-        """Return the unknown physical input that trims the upright state"""
-        return -float(self.wind_torque(np.zeros(self.xdim), t)[0])
-
-    def _default_uncertainty(self, x, t):
-        return self.uncertainty_model(x, t, self.wind_velocity_fcn(t))
-
     def uncertainty_model(self, x, t, wind_velocity):
         """Return the gravity, damping, and scheduled wind acceleration mismatch."""
         q, q_dot = x[:2], x[2:]
         generalized_mismatch = (
             (self.damping - self.true_damping) * q_dot
             + (self.true_grav - self.grav) * self.gravity_shape(q)
-            + self.wind_torque(x, t, wind_velocity=wind_velocity)
+            + self.wind_torque(x, wind_velocity)
         )
         acceleration_mismatch = np.linalg.solve(self.mass_matrix(q), generalized_mismatch)
         return np.hstack((np.zeros(2), acceleration_mismatch))
