@@ -1,5 +1,3 @@
-"""Load and plot one saved nine-state quadrotor experiment."""
-
 import pickle
 from pathlib import Path
 from pprint import pformat
@@ -50,7 +48,6 @@ def plot_craccm_results(
     setting_columns = min(2, len(items))
     setting_rows = (len(items) + setting_columns - 1) // setting_columns
     reference_times = np.asarray(reference["t"])
-    waypoints = trajectories[reference_label].get("waypoints")
     waypoint_times = trajectories[reference_label].get("waypoint_times")
     interval_duration = config.get("interval_duration") if config is not None else None
     if interval_duration is None and waypoint_times is not None and len(waypoint_times) > 1:
@@ -70,7 +67,6 @@ def plot_craccm_results(
     fig, ax = plt.subplots(figsize=(8, 6))
     position_fig, position_ax = plt.subplots(figsize=(8, 6))
     figures.extend((fig, position_fig))
-    desired_histories = {}
     comparison_rows = []
     for label, result in items:
         x_d_hist = result.get("x_d_hist")
@@ -79,7 +75,6 @@ def plot_craccm_results(
             x_d_hist = np.column_stack(
                 [np.interp(result["t"], trajectory["t_x"], state) for state in trajectory["x_d"]]
             )
-        desired_histories[label] = x_d_hist
         error = result["x_hist"] - x_d_hist
         tracking_error = np.linalg.norm(error, axis=1)
         position_error = np.linalg.norm(error[:, :3], axis=1)
@@ -145,26 +140,6 @@ def plot_craccm_results(
         axs[0].legend(fontsize="small")
     fig.suptitle("Nine-state quadrotor controls and QP slack comparison")
     fig.set_label("quadrotor_9d_control_slack")
-
-    reference_plot, reference_axes = plt.subplots(
-        3, 1, sharex=True, figsize=(10, 7), constrained_layout=True
-    )
-    figures.append(reference_plot)
-    reference_plot.set_label("quadrotor_9d_reference")
-
-    for i, reference_ax in enumerate(reference_axes):
-        for label, result in items:
-            reference_ax.plot(
-                result["t"], desired_histories[label][:, i], color=color_map[label], label=label
-            )
-        if waypoints is not None and waypoint_times is not None:
-            reference_ax.plot(
-                waypoint_times, waypoints[:, i], "ko", markersize=3, label="waypoints"
-            )
-        reference_ax.set_ylabel(state_labels[i])
-        reference_ax.grid(alpha=0.3)
-    reference_axes[0].legend(fontsize="small", ncol=2)
-    reference_axes[-1].set_xlabel("time (s)")
 
     wind_schedule = reference.get("uncertainty_schedule_values")
     if wind_schedule is not None and interval_duration is not None:
@@ -242,8 +217,9 @@ def plot_craccm_results(
 
         panel = adaptation_panels.flat[index]
         panel.suptitle(label)
-        axs = panel.subplots(6, 1, sharex=True)
-        for parameter_index, ax in enumerate(axs[:4]):
+        adim = result["a_hat_hist"].shape[1]
+        axs = panel.subplots(adim + 2, 1, sharex=True)
+        for parameter_index, ax in enumerate(axs[:adim]):
             ax.plot(
                 result["t"], result["a_hat_hist"][:, parameter_index],
                 color=color, label=r"$\hat a$",
@@ -302,9 +278,10 @@ def plot_craccm_results(
     plt.tight_layout()
     results_directory = Path(__file__).resolve().parent / "results"
     results_directory.mkdir(exist_ok=True)
-    row_format = "{:<22} | {:>9} | {:>9} | {:>16} | {:>16} | {:>11} | {:>9} | {}"
+    row_format = "{:<22} | {:>31} | {:>31} | {:>29} | {:>29} | {:>11} | {:>9} | {}"
     header = row_format.format(
-        "Method", "RMS state", "Max state", "RMS position (m)", "Max position (m)",
+        "Method", "RMS tracking error (full state)", "Max tracking error (full state)",
+        "RMS tracking error (position)", "Max tracking error (position)",
         "Max control", "Max slack", "Status",
     )
     parameters = {key: value for key, value in (config or {}).items() if key != "nominal_waypoints"}

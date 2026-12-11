@@ -1,13 +1,9 @@
-import os
 import pickle
-import sys
 from pathlib import Path
 from pprint import pformat
 
 import matplotlib.pyplot as plt
 import numpy as np
-
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
 
 
 def plot_craccm_results(
@@ -176,8 +172,9 @@ def plot_craccm_results(
 
         panel = adaptation_panels.flat[index]
         panel.suptitle(label)
-        axs = panel.subplots(4, 1, sharex=True)
-        for parameter_index, ax in enumerate(axs[:2]):
+        adim = result["a_hat_hist"].shape[1]
+        axs = panel.subplots(adim + 2, 1, sharex=True)
+        for parameter_index, ax in enumerate(axs[:adim]):
             ax.plot(
                 result["t"], result["a_hat_hist"][:, parameter_index],
                 color=color, label=r"$\hat a$",
@@ -236,9 +233,10 @@ def plot_craccm_results(
     plt.tight_layout()
     results_directory = Path(__file__).resolve().parent / "results"
     results_directory.mkdir(exist_ok=True)
-    row_format = "{:<22} | {:>9} | {:>9} | {:>16} | {:>16} | {:>11} | {:>9} | {}"
+    row_format = "{:<22} | {:>31} | {:>31} | {:>29} | {:>29} | {:>11} | {:>9} | {}"
     header = row_format.format(
-        "Method", "RMS state", "Max state", "RMS position (m)", "Max position (m)",
+        "Method", "RMS tracking error (full state)", "Max tracking error (full state)",
+        "RMS tracking error (position)", "Max tracking error (position)",
         "Max control", "Max slack", "Status",
     )
     parameters = {key: value for key, value in (config or {}).items() if key != "nominal_waypoints"}

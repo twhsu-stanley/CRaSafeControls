@@ -1,14 +1,8 @@
-import os
 import pickle
-import sys
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
-
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
-
-from systems.pendubot.pendubot import Pendubot
 
 
 def plot_craclf_results(results, file_format="png", *, config=None):
@@ -102,9 +96,10 @@ def plot_craclf_results(results, file_format="png", *, config=None):
     for (label, result), panel in zip(items, panels.flat):
         color = color_map[label]
         result_end_time = float(result["t"][-1])
-        axs = panel.subplots(Pendubot.adim + 2, 1, sharex=True)
+        adim = result["a_hat_hist"].shape[1]
+        axs = panel.subplots(adim + 2, 1, sharex=True)
         panel.suptitle(label)
-        for parameter_index, ax in enumerate(axs[: Pendubot.adim]):
+        for parameter_index, ax in enumerate(axs[:adim]):
             ax.plot(
                 result["t"],
                 result["a_hat_hist"][:, parameter_index],

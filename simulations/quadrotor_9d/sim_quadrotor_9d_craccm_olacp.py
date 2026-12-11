@@ -728,7 +728,7 @@ def main():
     """Edit this setup, pretrain the uncertainty model and run the four controllers."""
     K_pre = 64
     N_cal = 32
-    K = 60
+    K = 30
     B = 4
     dt = 0.01
     interval_duration = 2.0

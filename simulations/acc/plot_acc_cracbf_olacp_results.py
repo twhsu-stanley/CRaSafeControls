@@ -1,14 +1,8 @@
-import os
 import pickle
-import sys
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
-
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
-
-from systems.acc.acc import ACC
 
 
 def plot_cracbf_results(results, file_format="png", *, config=None):
@@ -149,7 +143,8 @@ def plot_cracbf_results(results, file_format="png", *, config=None):
     panels = fig.subfigures(setting_rows, setting_columns, squeeze=False)
     for (label, result), panel in zip(items, panels.flat):
         color = color_map[label]
-        axs = panel.subplots(ACC.adim, 1, sharex=True)
+        adim = result["a_hat_hist"].shape[1]
+        axs = panel.subplots(adim, 1, sharex=True)
         panel.suptitle(label)
         for component, ax in enumerate(axs):
             ax.plot(
