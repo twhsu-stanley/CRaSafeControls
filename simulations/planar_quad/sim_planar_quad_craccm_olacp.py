@@ -79,10 +79,10 @@ def run_pretraining(system, olacp, config, plot=True):
     def schedule_index(t):
         return min(int(np.floor(max(float(t), 0.0) / interval_duration)), K_pre - 1)
 
-    def true_uncertainty(x, t):
-        return system.uncertainty_model(x, t, schedule_values[:, schedule_index(t)], mass)
+    def uncertainty_schedule(t):
+        return {"wind_velocity": schedule_values[:, schedule_index(t)], "mass": mass}
 
-    system.true_uncertainty_fcn = true_uncertainty
+    system.uncertainty_schedule = uncertainty_schedule
     system.set_representation(olacp.Theta)
     x = config["pretrain_initial_state"].copy()
     x_hist = np.zeros((len(t_pre), system.xdim))
@@ -289,10 +289,10 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     def schedule_index(t):
         return min(int(np.floor(max(float(t), 0.0) / interval_duration)), K - 1)
 
-    def true_uncertainty(x, t):
-        return system.uncertainty_model(x, t, schedule_values[:, schedule_index(t)], mass)
+    def uncertainty_schedule(t):
+        return {"wind_velocity": schedule_values[:, schedule_index(t)], "mass": mass}
 
-    system.true_uncertainty_fcn = true_uncertainty
+    system.uncertainty_schedule = uncertainty_schedule
     online_olacp.clear_buffers()
     if online_olacp._representation_intervals:
         raise RuntimeError("The pretrained OLACP contains an incomplete representation block")

@@ -82,10 +82,15 @@ def run_pretraining(system, olacp, config, plot=True):
         payload = rng.uniform(*config["pretrain_payload_range"])
         phase = rng.uniform(0, 2 * np.pi)
 
-        def true_uncertainty(x, t):
-            return system.uncertainty_model(x, t, wind, payload, phase, config["residual_scale"])
+        def uncertainty_schedule(_t):
+            return {
+                "wind_velocity": wind,
+                "payload": payload,
+                "phase": phase,
+                "residual_scale": config["residual_scale"],
+            }
 
-        system.true_uncertainty_fcn = true_uncertainty
+        system.uncertainty_schedule = uncertainty_schedule
         for interval_sample_index in range(I_length):
             sample_index = interval_index * I_length + interval_sample_index
             t = float(t_pre[sample_index])
@@ -317,13 +322,11 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     wind_pattern = np.vstack((wind_x, wind_y, wind_z)) * config.get("wind_scale", 1.0)
     schedule_values = wind_pattern[:, np.arange(K) % wind_pattern.shape[1]]
 
-    def true_uncertainty(x, t):
+    def uncertainty_schedule(t):
         index = int(np.floor(max(float(t), 0.0) / interval_duration)) % wind_pattern.shape[1]
-        return system.uncertainty_model(
-            x, t, wind_pattern[:, index], residual_scale=config["residual_scale"]
-        )
+        return {"wind_velocity": wind_pattern[:, index], "residual_scale": config["residual_scale"]}
 
-    system.true_uncertainty_fcn = true_uncertainty
+    system.uncertainty_schedule = uncertainty_schedule
     online_olacp.clear_buffers()
     if online_olacp._representation_intervals:
         raise RuntimeError("The pretrained OLACP contains an incomplete representation block")

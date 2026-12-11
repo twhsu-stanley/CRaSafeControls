@@ -10,6 +10,11 @@ class ControlAffineSystem:
             raise TypeError("Parameters must be a dictionary.")
         self.params = params
 
+        self.uncertainty_schedule = None
+        self.true_uncertainty_fcn = params.get("true_uncertainty")
+        if self.true_uncertainty_fcn is not None and not callable(self.true_uncertainty_fcn):
+            raise TypeError("true_uncertainty must be callable as w(x, t)")
+
         self.use_cp = self.params.get("use_cp", False)
         self.cp_quantile = self.params.get("cp_quantile", 0.0)
         self.use_adaptive = self.params.get("use_adaptive", False)
@@ -101,6 +106,25 @@ class ControlAffineSystem:
 
     def dynamics(self, x, u):
         raise NotImplementedError("Dynamics are not implemented for this system")
+
+    def true_uncertainty(self, x, t=0.0):
+        """Evaluate the disturbance override or the system model with its scheduled inputs."""
+        x = np.asarray(x, dtype=float).reshape(self.xdim)
+        if self.true_uncertainty_fcn is not None:
+            uncertainty = self.true_uncertainty_fcn(x, t)
+        elif self.uncertainty_schedule is not None:
+            uncertainty = self.uncertainty_model(x, t, **self.uncertainty_schedule(t))
+        else:
+            uncertainty = self._default_uncertainty(x, t)
+        uncertainty = np.asarray(uncertainty, dtype=float)
+        if uncertainty.shape != (self.xdim,):
+            raise ValueError(f"true_uncertainty(x, t) must return shape ({self.xdim},)")
+        if not np.all(np.isfinite(uncertainty)):
+            raise ValueError("true_uncertainty(x, t) must be finite")
+        return uncertainty
+
+    def _default_uncertainty(self, x, t):
+        return np.zeros(self.xdim)
 
     def f(self, x):
         """Evaluate the nominal drift as an xdim-vector"""

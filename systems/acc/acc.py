@@ -97,12 +97,6 @@ class ACC(ControlAffineSystem):
         if not np.isfinite(self.z_min):
             raise ValueError("z_min must be finite")
         
-        self.true_uncertainty_fcn = params.get("true_uncertainty")
-        if self.true_uncertainty_fcn is None:
-            self.true_uncertainty_fcn = lambda x, t: np.zeros(self.xdim)
-        if not callable(self.true_uncertainty_fcn):
-            raise TypeError("true_uncertainty must be callable as w(x, t)")
-
         super().__init__(params)
 
     def f(self, x):
@@ -236,16 +230,6 @@ class ACC(ControlAffineSystem):
         wake = 1.0 - beta_3 * np.exp(-beta_4 * z)
         drag = d0 + beta_1 * v + beta_2 * (v - wind_velocity) ** 2 * wake
         return np.array([0.0, drag / mass, delta_lead_velocity])
-
-    def true_uncertainty(self, x, t):
-        uncertainty = np.asarray(self.true_uncertainty_fcn(x, t), dtype=float)
-        if uncertainty.shape != (self.xdim,):
-            raise ValueError(
-                f"true_uncertainty(x, t) must return shape ({self.xdim},)"
-            )
-        if not np.all(np.isfinite(uncertainty)):
-            raise ValueError("true_uncertainty(x, t) must be finite")
-        return uncertainty
 
     def dynamics(self, x, u, t=0.0):
         x = np.asarray(x, dtype=float).reshape(self.xdim)

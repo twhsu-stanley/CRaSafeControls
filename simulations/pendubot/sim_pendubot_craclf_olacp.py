@@ -44,11 +44,12 @@ def run_pretraining(system, olacp, config, plot=True):
     def schedule_index(t):
         return min(int(np.floor(max(float(t), 0.0) / interval_duration)), K_pre - 1)
 
-    def wind_velocity(t):
+    def uncertainty_schedule(t):
         index = schedule_index(t)
-        return np.array([horizontal_wind_schedule[index], vertical_wind_schedule[index]])
+        wind_velocity = np.array([horizontal_wind_schedule[index], vertical_wind_schedule[index]])
+        return {"wind_velocity": wind_velocity}
 
-    system.wind_velocity_fcn = wind_velocity
+    system.uncertainty_schedule = uncertainty_schedule
     system.set_representation(olacp.Theta)
     x = config["main_initial_state"].copy()
     x_hist = np.zeros((len(t_pre), system.xdim))
@@ -71,7 +72,7 @@ def run_pretraining(system, olacp, config, plot=True):
 
             x_hist[sample_index] = x
             u_hist[sample_index] = float(u.item())
-            wind_hist[sample_index] = wind_velocity(t)
+            wind_hist[sample_index] = uncertainty_schedule(t)["wind_velocity"]
             xdot = system.dynamics(x, u, t)
             olacp.add_data_to_buffers(x, system.dynamics_nominal(x, u), xdot=xdot)
 
@@ -258,9 +259,10 @@ def run_craclf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     def schedule_index(t):
         return min(int(np.floor(max(float(t), 0.0) / interval_duration)), K - 1)
 
-    def wind_velocity(t):
+    def uncertainty_schedule(t):
         index = schedule_index(t)
-        return np.array([horizontal_wind_schedule[index], vertical_wind_schedule[index]])
+        wind_velocity = np.array([horizontal_wind_schedule[index], vertical_wind_schedule[index]])
+        return {"wind_velocity": wind_velocity}
 
     online_olacp.clear_buffers()
     if online_olacp._representation_intervals:
@@ -269,7 +271,7 @@ def run_craclf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     online_olacp.representation_loss_gradient = system.representation_loss_gradient
     if not use_adaptive:
         online_olacp.a_k = np.zeros(system.adim)
-    system.wind_velocity_fcn = wind_velocity
+    system.uncertainty_schedule = uncertainty_schedule
     system.set_representation(online_olacp.Theta)
     if use_cp:
         system.cp_quantile = online_olacp.compute_quantile()
@@ -315,7 +317,7 @@ def run_craclf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         if use_cp:
             quantile_hist[index] = system.cp_quantile
         theta_hist[index] = system.Theta_hat
-        wind_hist[index] = wind_velocity(sample_time)
+        wind_hist[index] = uncertainty_schedule(sample_time)["wind_velocity"]
         if np.all(np.isfinite(terminal_x)) and np.all(np.isfinite(terminal_a_hat)):
             V_hist[index] = float(system.clf(terminal_x, terminal_a_hat))
         return terminal_x, terminal_a_hat, terminal_rho
@@ -339,7 +341,7 @@ def run_craclf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         if use_cp:
             quantile_hist[sample_index] = system.cp_quantile
         theta_hist[sample_index] = system.Theta_hat
-        wind_hist[sample_index] = wind_velocity(t)
+        wind_hist[sample_index] = uncertainty_schedule(t)["wind_velocity"]
         V_hist[sample_index] = float(system.clf(x, a_hat))
 
         u_ref = np.zeros(system.udim)

@@ -58,14 +58,17 @@ def run_pretraining(system, olacp, config, plot=True):
     def schedule_index(t):
         return min(int(np.floor(max(float(t), 0.0) / interval_duration)), K_pre - 1)
 
-    def true_uncertainty(x, t):
+    def uncertainty_schedule(t):
         index = schedule_index(t)
-        return system.uncertainty_model(
-            x, t, d0_schedule[index], wind_schedule[index], delta_lead_schedule[index],
-            mass, drag_coefficients,
-        )
+        return {
+            "d0": d0_schedule[index],
+            "wind_velocity": wind_schedule[index],
+            "delta_lead_velocity": delta_lead_schedule[index],
+            "mass": mass,
+            "drag_coefficients": drag_coefficients,
+        }
 
-    system.true_uncertainty_fcn = true_uncertainty
+    system.uncertainty_schedule = uncertainty_schedule
     system.set_representation(olacp.Theta)
     x = config["pretrain_initial_state"].copy()
     x_hist = np.zeros((len(t_pre), system.xdim))
@@ -297,12 +300,15 @@ def run_cracbf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     def schedule_index(t):
         return min(int(np.floor(max(float(t), 0.0) / interval_duration)), K - 1)
 
-    def true_uncertainty(x, t):
+    def uncertainty_schedule(t):
         index = schedule_index(t)
-        return system.uncertainty_model(
-            x, t, d0_schedule[index], wind_schedule[index], delta_lead_schedule[index],
-            mass, drag_coefficients,
-        )
+        return {
+            "d0": d0_schedule[index],
+            "wind_velocity": wind_schedule[index],
+            "delta_lead_velocity": delta_lead_schedule[index],
+            "mass": mass,
+            "drag_coefficients": drag_coefficients,
+        }
 
     online_olacp.clear_buffers()
     if online_olacp._representation_intervals:
@@ -317,7 +323,7 @@ def run_cracbf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         raise RuntimeError("The online representation callback is bound to the wrong ACC object")
     if online_olacp.representation_loss_gradient.__self__ is not system:
         raise RuntimeError("The online loss-gradient callback is bound to the wrong ACC object")
-    system.true_uncertainty_fcn = true_uncertainty
+    system.uncertainty_schedule = uncertainty_schedule
     system.set_representation(online_olacp.Theta)
     if use_cp:
         system.cp_quantile = online_olacp.compute_quantile()
@@ -558,7 +564,7 @@ def run_cracbf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         partial_Y = [np.asarray(Y_t) for Y_t in online_olacp._Y_buffer]
         termination_state = x_hist[termination_index]
         termination_time = t_hist[termination_index]
-        partial_true.append(true_uncertainty(termination_state, termination_time))
+        partial_true.append(system.true_uncertainty(termination_state, termination_time))
         partial_Y.append(system.Y(termination_state))
         partial_true = np.asarray(partial_true)
         partial_fitted_a = online_olacp.a_k.copy()
@@ -824,7 +830,6 @@ def main():
     }
     base_params = {
         "Theta_init": theta_init.copy(),
-        "true_uncertainty": lambda x, t: np.zeros(ACC.xdim),
         "m": mass,
         "vd": desired_velocity,
         "Kp": 2000.0,
@@ -922,10 +927,7 @@ def main():
         pickle.dump(
             {
                 "config": config,
-                # Omit the runtime-only uncertainty lambda, which pickle cannot serialize.
-                "base_params": {
-                    key: value for key, value in base_params.items() if key != "true_uncertainty"
-                },
+                "base_params": base_params,
                 "pretraining_history": pretraining_history,
                 "results": results,
             },
