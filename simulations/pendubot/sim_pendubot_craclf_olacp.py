@@ -17,6 +17,13 @@ from olacp import OLACP
 from systems.pendubot.pendubot import Pendubot
 
 
+def pretraining_control(system, x, t, config):
+    """Apply local LQR feedback with sinusoidal torque excitation."""
+    phase = 2.0 * np.pi * config["pretrain_excitation_frequency"] * t
+    excitation = config["pretrain_excitation_amplitude"] * np.sin(phase)
+    return system.local_lqr_control(x, system.a_center) + excitation
+
+
 def run_pretraining(system, olacp, config, plot=True):
     """Pretrain the representation and collect initial OLACP calibration scores."""
     K_pre = config["K_pre"]
@@ -55,18 +62,12 @@ def run_pretraining(system, olacp, config, plot=True):
     prediction_error_hist = np.full(len(t_pre), np.nan)
     true_uncertainty_hist = np.full((len(t_pre), system.xdim), np.nan)
     fitted_uncertainty_hist = np.full((len(t_pre), system.xdim), np.nan)
-    a_hat_0 = system.a_center.copy()
 
     for interval_index in range(K_pre):
         for interval_sample_index in range(I_length):
             sample_index = interval_index * I_length + interval_sample_index
             t = t_pre[sample_index]
-            excitation = config["pretrain_excitation_amplitude"] * np.sin(
-                2.0 * np.pi * config["pretrain_excitation_frequency"] * t
-            ) #+ config["pretrain_excitation_amplitude"] / 2.0 * np.sin(
-            #    2.0 * np.pi * config["pretrain_excitation_frequency"] * 2 * t
-            #)
-            u = system.local_lqr_control(x, a_hat_0) + excitation
+            u = pretraining_control(system, x, t, config)
 
             x_hist[sample_index] = x
             u_hist[sample_index] = float(u.item())

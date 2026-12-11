@@ -16,6 +16,24 @@ from olacp import OLACP
 from systems.acc.acc import ACC
 
 
+def pretraining_control(x, t, config):
+    """Track a varying gap reference and return the input and commands for logging."""
+    x = np.asarray(x, dtype=float).reshape(ACC.xdim)
+    period = config["pretrain_gap_reference_period"]
+    phase = (float(t) / period + 0.25) % 1.0
+    triangular_wave = 1.0 - 4.0 * abs(phase - 0.5)
+    gap_reference = config["pretrain_gap_reference_center"]
+    gap_reference += config["pretrain_gap_reference_amplitude"] * triangular_wave
+    velocity_command = config["desired_velocity"]
+    velocity_command += config["pretrain_gap_gain"] * (x[2] - gap_reference)
+    velocity_command = np.clip(
+        velocity_command, config["pretrain_v_lower"] + 1.0, config["pretrain_v_upper"] - 1.0
+    )
+    input_command = config["mass"] * config["pretrain_velocity_gain"] * (velocity_command - x[1])
+    input_command = float(np.clip(input_command, config["u_min"], config["u_max"]))
+    return input_command, float(velocity_command), float(gap_reference)
+
+
 def run_pretraining(system, olacp, config, plot=True):
     """Pretrain the representation and collect initial OLACP calibration scores."""
     K_pre = config["K_pre"]
@@ -25,7 +43,6 @@ def run_pretraining(system, olacp, config, plot=True):
     expected_score_count = min(len(olacp.S_cal) + K_pre, config["N_cal"])
     mass = config["mass"]
     drag_coefficients = (config["beta_1"], config["beta_2"], config["beta_3"], config["beta_4"])
-    desired_velocity = config["desired_velocity"]
     nominal_lead_velocity = config["nominal_lead_velocity"]
     u_min = config["u_min"]
     u_max = config["u_max"]
@@ -48,22 +65,6 @@ def run_pretraining(system, olacp, config, plot=True):
             mass, drag_coefficients,
         )
 
-    def expert_control(x, t):
-        x = np.asarray(x, dtype=float).reshape(ACC.xdim)
-        period = config["pretrain_gap_reference_period"]
-        phase = (float(t) / period + 0.25) % 1.0
-        triangular_wave = 1.0 - 4.0 * abs(phase - 0.5)
-        gap_reference = config["pretrain_gap_reference_center"]
-        gap_reference += config["pretrain_gap_reference_amplitude"] * triangular_wave
-        velocity_command = desired_velocity
-        velocity_command += config["pretrain_gap_gain"] * (x[2] - gap_reference)
-        velocity_command = np.clip(
-            velocity_command, config["pretrain_v_lower"] + 1.0, config["pretrain_v_upper"] - 1.0
-        )
-        input_command = mass * config["pretrain_velocity_gain"] * (velocity_command - x[1])
-        input_command = float(np.clip(input_command, u_min, u_max))
-        return input_command, float(velocity_command), float(gap_reference)
-
     system.true_uncertainty_fcn = true_uncertainty
     system.set_representation(olacp.Theta)
     x = config["pretrain_initial_state"].copy()
@@ -81,57 +82,58 @@ def run_pretraining(system, olacp, config, plot=True):
     true_uncertainty_hist = np.full((len(t_pre), system.xdim), np.nan)
     fitted_uncertainty_hist = np.full((len(t_pre), system.xdim), np.nan)
 
-    for sample_index, t in enumerate(t_pre):
-        interval_index = sample_index // I_length
-        x_hist[sample_index] = x
-        u, velocity_command, gap_reference = expert_control(x, t)
-        u_hist[sample_index] = u
-        velocity_command_hist[sample_index] = velocity_command
-        gap_reference_hist[sample_index] = gap_reference
-        lead_velocity_hist[sample_index] = (
-            nominal_lead_velocity + delta_lead_schedule[interval_index]
-        )
-        olacp.add_data_to_buffers(
-            x, system.dynamics_nominal(x, u), xdot=system.dynamics(x, u, t)
-        )
-
-        if sample_index < len(t_pre) - 1:
-            solution = solve_ivp(
-                lambda tau, state: system.dynamics(state, u, tau),
-                (t_pre[sample_index], t_pre[sample_index + 1]),
-                x,
-                method="BDF",
-                rtol=1e-7,
-                atol=1e-9,
-                t_eval=[t_pre[sample_index + 1]],
+    for interval_index in range(K_pre):
+        lead_velocity = nominal_lead_velocity + delta_lead_schedule[interval_index]
+        for interval_sample_index in range(I_length):
+            sample_index = interval_index * I_length + interval_sample_index
+            t = t_pre[sample_index]
+            u, velocity_command, gap_reference = pretraining_control(x, t, config)
+            x_hist[sample_index] = x
+            u_hist[sample_index] = u
+            velocity_command_hist[sample_index] = velocity_command
+            gap_reference_hist[sample_index] = gap_reference
+            lead_velocity_hist[sample_index] = lead_velocity
+            olacp.add_data_to_buffers(
+                x, system.dynamics_nominal(x, u), xdot=system.dynamics(x, u, t)
             )
-            if not solution.success:
-                raise RuntimeError(solution.message)
-            x = solution.y[:, -1]
-            if not np.all(np.isfinite(x)):
-                raise RuntimeError("The ACC pretraining state became non-finite")
 
-        if (sample_index + 1) % I_length == 0:
-            olacp.estimate_uncertainty(dt)
-            olacp.fit_parameter(system.a_ub, system.a_lb)
-            score = float(olacp.compute_score(olacp.a_k))
-            interval_true = np.asarray(olacp._w_buffer, dtype=float)
-            interval_fitted = np.asarray([Y_t @ olacp.a_k for Y_t in olacp._Y_buffer])
-            interval_error = np.sum((interval_fitted - interval_true) ** 2, axis=1)
-            olacp.append_score(score)
-            representation_update = olacp.update_representation()
-            if representation_update is not None:
-                system.set_representation(representation_update["Theta"])
-            interval_start = sample_index - I_length + 1
-            interval_slice = slice(interval_start, sample_index + 1)
-            a_k_hist[interval_slice] = olacp.a_k
-            prediction_error_hist[interval_slice] = interval_error
-            true_uncertainty_hist[interval_slice] = interval_true
-            fitted_uncertainty_hist[interval_slice] = interval_fitted
-            score_hist[interval_index] = score
-            total_uncertainty_score_hist[interval_index] = olacp.compute_score()
-            theta_hist[interval_index + 1] = olacp.Theta
-            olacp.clear_buffers()
+            if sample_index < len(t_pre) - 1:
+                solution = solve_ivp(
+                    lambda tau, state: system.dynamics(state, u, tau),
+                    (t, t_pre[sample_index + 1]),
+                    x,
+                    method="BDF",
+                    rtol=1e-7,
+                    atol=1e-9,
+                    t_eval=[t_pre[sample_index + 1]],
+                )
+                if not solution.success:
+                    raise RuntimeError(solution.message)
+                x = solution.y[:, -1]
+                if not np.all(np.isfinite(x)):
+                    raise RuntimeError("The ACC pretraining state became non-finite")
+
+        olacp.estimate_uncertainty(dt)
+        olacp.fit_parameter(system.a_ub, system.a_lb)
+        score = float(olacp.compute_score(olacp.a_k))
+        interval_true = np.asarray(olacp._w_buffer, dtype=float)
+        interval_fitted = np.asarray([Y_t @ olacp.a_k for Y_t in olacp._Y_buffer])
+        interval_error = np.sum((interval_fitted - interval_true) ** 2, axis=1)
+        olacp.append_score(score)
+        representation_update = olacp.update_representation()
+        if representation_update is not None:
+            system.set_representation(representation_update["Theta"])
+
+        interval_start = interval_index * I_length
+        interval_slice = slice(interval_start, interval_start + I_length)
+        a_k_hist[interval_slice] = olacp.a_k
+        prediction_error_hist[interval_slice] = interval_error
+        true_uncertainty_hist[interval_slice] = interval_true
+        fitted_uncertainty_hist[interval_slice] = interval_fitted
+        score_hist[interval_index] = score
+        total_uncertainty_score_hist[interval_index] = olacp.compute_score()
+        theta_hist[interval_index + 1] = olacp.Theta
+        olacp.clear_buffers()
 
     if len(olacp.S_cal) != expected_score_count:
         raise RuntimeError("Pretraining produced an unexpected number of calibration scores")
@@ -843,7 +845,7 @@ def main():
         "dt": dt,
     }
 
-    pretrain_params = dict(base_params, use_cp=True, use_adaptive=True)
+    pretrain_params = dict(base_params, use_cp=False, use_adaptive=False)
     pretrain_system = ACC(pretrain_params)
 
     def representation_lr(update_index):
