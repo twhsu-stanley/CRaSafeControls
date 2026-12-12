@@ -1,11 +1,21 @@
 import pickle
+import sys
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib.ticker import MaxNLocator
 
 
-def plot_craclf_results(results, file_format="png", *, config=None):
+RESULTS_DIRECTORY = Path(__file__).resolve().parent / "results"
+RESULTS_FILENAME = "sim_pendubot_craclf_trials.pkl"
+TRIAL_NUMBER = 1  # One-based trial number for the single-trial comparison.
+
+
+def plot_craclf_results(
+    results, file_format="png", *, config=None, results_directory=RESULTS_DIRECTORY,
+    seed=None, filename_prefix="pendubot",
+):
     """Compare results and plot the longest recorded wind history.
 
     Save figures in this example's results folder as PNG (default) or PDF.
@@ -42,21 +52,23 @@ def plot_craclf_results(results, file_format="png", *, config=None):
         r"$q_2$ (deg)",
         r"$\dot q_1$ (deg/s)",
         r"$\dot q_2$ (deg/s)",
+        r"$\|x\|_2$",
     )
-    fig, axs = plt.subplots(4, 1, sharex=True, figsize=(8, 7))
+    state_plots = []
+    for label, result in items:
+        x = result["x_hist"]
+        states = np.column_stack((np.rad2deg(x), np.linalg.norm(x, axis=1)))
+        state_plots.append((label, result, states))
+    title_suffix = "" if seed is None else f" (seed {seed})"
+    fig, axs = plt.subplots(len(state_labels), 1, sharex=True, figsize=(8, 9))
     figures.append(fig)
     for state_index, ax in enumerate(axs):
-        for label, result in items:
-            ax.plot(
-                result["t"],
-                np.rad2deg(result["x_hist"][:, state_index]),
-                color=color_map[label],
-                label=label,
-            )
+        for label, result, states in state_plots:
+            ax.plot(result["t"], states[:, state_index], color=color_map[label], label=label)
             if result["status"] != "completed":
                 ax.plot(
                     result["t"][-1],
-                    np.rad2deg(result["x_hist"][-1, state_index]),
+                    states[-1, state_index],
                     "x",
                     color=color_map[label],
                     markersize=9,
@@ -66,8 +78,8 @@ def plot_craclf_results(results, file_format="png", *, config=None):
         ax.grid(True)
     axs[0].legend()
     axs[-1].set_xlabel("time (s)")
-    fig.suptitle("Pendubot state comparison")
-    fig.set_label("pendubot_states")
+    fig.suptitle(f"Pendubot state comparison{title_suffix}")
+    fig.set_label(f"{filename_prefix}_states")
 
     fig, axs = plt.subplots(2, 1, sharex=True, figsize=(8, 7))
     figures.append(fig)
@@ -87,8 +99,8 @@ def plot_craclf_results(results, file_format="png", *, config=None):
         ax.set_xlim(0.0, maximum_time)
         ax.grid(True)
         ax.legend()
-    fig.suptitle("Pendubot control and QP slack comparison")
-    fig.set_label("pendubot_control_slack")
+    fig.suptitle(f"Pendubot control and QP slack comparison{title_suffix}")
+    fig.set_label(f"{filename_prefix}_control_slack")
 
     fig = plt.figure(figsize=(7 * setting_columns, 9 * setting_rows), constrained_layout=True)
     figures.append(fig)
@@ -127,7 +139,7 @@ def plot_craclf_results(results, file_format="png", *, config=None):
         axs[0].legend()
         axs[-1].set_xlabel("time (s)")
     fig.suptitle("CRaCLF adaptation and OLACP identification")
-    fig.set_label("pendubot_adaptation")
+    fig.set_label(f"{filename_prefix}_adaptation")
 
     acp_items = [(label, result) for label, result in items if result["use_cp"]]
     if acp_items:
@@ -162,7 +174,7 @@ def plot_craclf_results(results, file_format="png", *, config=None):
                 ax.grid(True)
                 ax.legend()
         fig.suptitle("ACP diagnostics")
-        fig.set_label("pendubot_acp_diagnostics")
+        fig.set_label(f"{filename_prefix}_acp_diagnostics")
 
     fig, ax = plt.subplots(figsize=(8, 4))
     figures.append(fig)
@@ -174,7 +186,7 @@ def plot_craclf_results(results, file_format="png", *, config=None):
     ax.grid(True)
     ax.legend()
     fig.suptitle("Pendubot recorded wind history")
-    fig.set_label("pendubot_wind")
+    fig.set_label(f"{filename_prefix}_wind")
 
     fig, ax = plt.subplots(figsize=(8, 6))
     figures.append(fig)
@@ -187,11 +199,11 @@ def plot_craclf_results(results, file_format="png", *, config=None):
     ax.grid(True)
     ax.legend()
     fig.suptitle("Pendubot uncertainty fitting error")
-    fig.set_label("pendubot_uncertainty_fit")
+    fig.set_label(f"{filename_prefix}_uncertainty_fit")
 
     plt.tight_layout()
-    results_directory = Path(__file__).resolve().parent / "results"
-    results_directory.mkdir(exist_ok=True)
+    results_directory = Path(results_directory)
+    results_directory.mkdir(parents=True, exist_ok=True)
     for figure in figures:
         filename = results_directory / f"{figure.get_label()}.{file_format}"
         figure.savefig(filename, format=file_format, dpi=300, bbox_inches="tight")
@@ -201,10 +213,130 @@ def plot_craclf_results(results, file_format="png", *, config=None):
     return figures
 
 
-if __name__ == "__main__":
-    results_filename = "./simulations/pendubot/results/sim_pendubot_craclf_results.pkl"
-    with open(results_filename, "rb") as stream:
-        data = pickle.load(stream)
-        results = data["results"]
+def plot_craclf_trials(
+    trials, config, results_directory, *, trial_number=TRIAL_NUMBER, filename_prefix="pendubot"
+):
+    """Plot aggregate coverage and the comparison for the selected trial."""
+    if not isinstance(trial_number, (int, np.integer)) or not 1 <= trial_number <= len(trials):
+        raise ValueError(f"trial_number must be an integer from 1 to {len(trials)}")
+    results_directory = Path(results_directory)
+    results_directory.mkdir(parents=True, exist_ok=True)
+    paired_runs = [trial["results"] for trial in trials]
+    completed_pairs = [
+        runs for runs in paired_runs if all(run["status"] == "completed" for run in runs.values())
+    ]
+    comparison = completed_pairs or paired_runs
+    if completed_pairs:
+        print(f"State errors on {len(comparison)}/{len(trials)} shared completed trials")
+    else:
+        print("State errors through the first stop in each paired trial")
+    # Use only grid samples shared by all methods, even when a terminal event is off the grid.
+    sample_counts = [
+        int(np.floor(min(run["t"][-1] for run in runs.values()) / config["dt"] + 1e-8)) + 1
+        for runs in comparison
+    ]
 
-    plot_craclf_results(results, file_format="png", config=data.get("config"))
+    intervals = np.arange(1, config["K"] + 1)
+    acp_labels = [label for label, run in paired_runs[0].items() if run["use_cp"]]
+    fig, axes = plt.subplots(
+        len(acp_labels), 1, sharex=True, sharey=True, squeeze=False, figsize=(8, 5.5)
+    )
+    coverage_axes = dict(zip(acp_labels, axes[:, 0]))
+    target = 1 - config["delta_target"]
+    zeta = config["acp_lr"]
+    correction = (zeta + config["delta_init"]) / (zeta * intervals)
+    lower_bound = np.maximum(0.0, target - correction)
+    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+    print(f"{'Controller':<24}{'Completed':>11}{'Mean time (s)':>15}"
+          f"{'RMS norm':>12}{'Peak norm':>12}{'Coverage':>11}{'Median Q':>11}")
+    for index, label in enumerate(paired_runs[0]):
+        runs = [trial[label] for trial in paired_runs]
+        completed = sum(run["status"] == "completed" for run in runs)
+        mean_time = np.mean([run["t"][-1] for run in runs])
+        state_norms = [
+            np.linalg.norm(pair[label]["x_hist"][:count], axis=1)
+            for pair, count in zip(comparison, sample_counts)
+        ]
+        rms_norm = np.mean([np.sqrt(np.mean(norms**2)) for norms in state_norms])
+        peak_norm = np.mean([np.max(norms) for norms in state_norms])
+        coverage_text, quantile_text = "-", "-"
+        if runs[0]["use_cp"]:
+            coverage_ax = coverage_axes[label]
+            color = colors[index % len(colors)]
+            coverage_ax.set_title(label, loc="left")
+            coverage_ax.axhline(target, color="gray", linestyle="--", label=r"Target $1-\delta$")
+            coverage_ax.plot(intervals, lower_bound, "k:", label="Theoretical lower bound")
+            coverage_sum = np.zeros(len(intervals))
+            trial_counts = np.zeros_like(intervals)
+            quantiles = []
+            trial_label = "Individual trials"
+            for run in runs:
+                misses = run["miscoverage_hist"]
+                count = len(misses)
+                if not count:
+                    continue
+                trial_intervals = intervals[:count]
+                trial_coverage = np.cumsum(1 - misses) / trial_intervals
+                coverage_ax.step(
+                    trial_intervals, trial_coverage, where="post", color=color, alpha=0.3,
+                    linewidth=1, marker="." if count == 1 else None, label=trial_label,
+                )
+                trial_label = None
+                coverage_sum[:count] += trial_coverage
+                trial_counts[:count] += 1
+                quantiles.append(run["quantile_hist"][::config["I_length"]][:count])
+
+            observed = trial_counts > 0
+            if observed.any():
+                mean_intervals = intervals[observed]
+                mean_coverage = coverage_sum[observed] / trial_counts[observed]
+                coverage_ax.step(
+                    mean_intervals, mean_coverage, where="post", color=color, linewidth=2,
+                    marker="." if len(mean_intervals) == 1 else None, label="Mean across trials",
+                )
+                coverage_text = f"{mean_coverage[-1]:.1%}"
+                quantile_text = f"{np.nanmedian(np.concatenate(quantiles)):.3g}"
+            else:
+                coverage_ax.text(
+                    0.5, 0.35, "No scored intervals in any trial", ha="center", va="center",
+                    transform=coverage_ax.transAxes,
+                )
+            coverage_ax.legend(loc="lower right")
+
+        completion_text = f"{completed}/{len(trials)}"
+        print(f"{label:<24}{completion_text:>11}{mean_time:15.2f}"
+              f"{rms_norm:12.4f}{peak_norm:12.4f}{coverage_text:>11}{quantile_text:>11}")
+
+    fig.supxlabel("Interval")
+    fig.supylabel("Cumulative empirical coverage")
+    for ax in coverage_axes.values():
+        ax.set_ylim(-0.03, 1.05)
+        ax.xaxis.set_major_locator(MaxNLocator(integer=True))
+        ax.grid(True)
+    fig.tight_layout()
+    coverage_path = results_directory / f"{filename_prefix}_coverage.png"
+    fig.savefig(coverage_path, dpi=300, bbox_inches="tight")
+    print(f"Saved coverage figure to {coverage_path}")
+
+    trial = trials[trial_number - 1]
+    seed = trial["uncertainty"]["seed"]
+    print(f"Plotting trial {trial_number} (seed {seed})")
+    plot_craclf_results(
+        trial["results"], results_directory=results_directory, seed=seed,
+        filename_prefix=f"{filename_prefix}_trial_{trial_number}",
+    )
+
+
+if __name__ == "__main__":
+    results_path = Path(sys.argv[1]) if len(sys.argv) > 1 else RESULTS_DIRECTORY / RESULTS_FILENAME
+    with results_path.open("rb") as stream:
+        data = pickle.load(stream)
+    if "trials" in data:
+        prefix = "pendubot" if results_path.name == RESULTS_FILENAME else results_path.stem
+        plot_craclf_trials(
+            data["trials"], data["config"], results_path.parent, filename_prefix=prefix
+        )
+    else:
+        plot_craclf_results(
+            data["results"], config=data.get("config"), results_directory=results_path.parent
+        )
