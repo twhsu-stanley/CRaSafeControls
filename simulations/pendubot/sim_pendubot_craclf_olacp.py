@@ -30,7 +30,7 @@ def generate_uncertainty(seed, interval_count):
     speed_max = 12.0
     angle_max = np.deg2rad(20.0)
     horizontal_max = 1.5
-    step_max = np.array([0.5, np.deg2rad(1.0)])
+    step_max = np.array([1.0, np.deg2rad(2.0)])
     wind_polar = np.empty((interval_count, 2))
     speed = rng.uniform(0.0, speed_max)
     tilt_limit = min(angle_max, np.arcsin(horizontal_max / max(speed, horizontal_max)))
@@ -572,7 +572,7 @@ def run_trial(seed, *, config, base_params, pretrained_olacp, total_scores):
     return {"uncertainty": uncertainty, "results": results}
 
 
-def main(num_trials=5, *, results_directory=RESULTS_DIRECTORY, workers=1):
+def main(num_trials=30, *, results_directory=RESULTS_DIRECTORY, workers=1):
     """Pretrain once and compare the controllers on paired uncertainty draws."""
     if num_trials < 1:
         raise ValueError("num_trials must be positive")
@@ -604,7 +604,7 @@ def main(num_trials=5, *, results_directory=RESULTS_DIRECTORY, workers=1):
     delta_init = 0.1
     theta_seed = 11
     pretraining_seed = 0
-    trial_seeds = list(range(100, 100 + num_trials))
+    trial_seeds = list(range(1000, 1000 + num_trials))
 
     m1 = 1.0
     m2 = 2.0
@@ -643,7 +643,7 @@ def main(num_trials=5, *, results_directory=RESULTS_DIRECTORY, workers=1):
         "pretrain_excitation_amplitude": 6.0,
         "pretrain_excitation_frequency": 0.1,
         "pretrain_state_norm_max": 5.0,
-        "main_initial_state": np.array([0.18, -0.10, 0.0, 0.0]),
+        "main_initial_state": np.array([0.10, -0.15, 0.0, 0.0]),
         "x_norm_divergence_threshold": 5.0,
         "rho_divergence_threshold": 1e6,
     }
@@ -669,9 +669,8 @@ def main(num_trials=5, *, results_directory=RESULTS_DIRECTORY, workers=1):
         "a_hat_norm_max": a_hat_norm_max,
         "epsilon": projection_epsilon,
         "eta_clf": clf_scale * 10.0,
-        "clf_rate": 0.5,
-        # Restore full tightening closer to upright to reduce the residual regulation error.
-        "clf_goal_radius": 0.08,
+        "clf_rate": 1.25,
+        "clf_goal_radius": 0.05,
         # Allow slack near low control authority rather than nearly enforcing a hard constraint.
         "weight_slack": 1e2 / clf_scale**2,
         "dt": dt,
@@ -742,4 +741,4 @@ def main(num_trials=5, *, results_directory=RESULTS_DIRECTORY, workers=1):
 
 
 if __name__ == "__main__":
-    main(workers=min(5, os.cpu_count() or 1))
+    main(workers=min(15, os.cpu_count() or 1))

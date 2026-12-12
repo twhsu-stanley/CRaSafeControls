@@ -47,6 +47,11 @@ def plot_craclf_results(
     setting_columns = min(2, len(items))
     setting_rows = (len(items) + setting_columns - 1) // setting_columns
 
+    title_suffix = "" if seed is None else f" (seed {seed})"
+    state_fig, state_axes = plt.subplots(4, 1, sharex=True, figsize=(8, 8), layout="constrained")
+    norm_fig, norm_ax = plt.subplots(figsize=(8, 4), layout="constrained")
+    figures.extend((state_fig, norm_fig))
+    comparison_axes = (*state_axes, norm_ax)
     state_labels = (
         r"$q_1$ (deg)",
         r"$q_2$ (deg)",
@@ -54,32 +59,31 @@ def plot_craclf_results(
         r"$\dot q_2$ (deg/s)",
         r"$\|x\|_2$",
     )
-    state_plots = []
     for label, result in items:
         x = result["x_hist"]
-        states = np.column_stack((np.rad2deg(x), np.linalg.norm(x, axis=1)))
-        state_plots.append((label, result, states))
-    title_suffix = "" if seed is None else f" (seed {seed})"
-    fig, axs = plt.subplots(len(state_labels), 1, sharex=True, figsize=(8, 9))
-    figures.append(fig)
-    for state_index, ax in enumerate(axs):
-        for label, result, states in state_plots:
-            ax.plot(result["t"], states[:, state_index], color=color_map[label], label=label)
+        series = (*np.rad2deg(x).T, np.linalg.norm(x, axis=1))
+        if result["use_cp"] and result["use_adaptive"]:
+            style = dict(linestyle="-", linewidth=1.6, alpha=1.0, zorder=3)
+        else:
+            style = dict(linestyle="--", linewidth=1.0, alpha=0.3, zorder=2)
+        for ax, values in zip(comparison_axes, series):
+            ax.plot(result["t"], values, color=color_map[label], label=label, **style)
             if result["status"] != "completed":
-                ax.plot(
-                    result["t"][-1],
-                    states[-1, state_index],
-                    "x",
-                    color=color_map[label],
-                    markersize=9,
-                )
-        ax.set_ylabel(state_labels[state_index])
-        ax.set_xlim(0.0, maximum_time)
-        ax.grid(True)
-    axs[0].legend()
-    axs[-1].set_xlabel("time (s)")
-    fig.suptitle(f"Pendubot state comparison{title_suffix}")
-    fig.set_label(f"{filename_prefix}_states")
+                ax.plot(result["t"][-1], values[-1], "x", color=color_map[label], markersize=9)
+
+    for ax, ylabel in zip(comparison_axes, state_labels):
+        ax.set_ylabel(ylabel)
+        ax.margins(x=0.01)
+        ax.grid(alpha=0.25)
+    for ax in (state_axes[0], norm_ax):
+        ax.xaxis.set_major_locator(MaxNLocator(nbins=8, steps=[1, 2, 3, 4, 5, 10]))
+        ax.legend(loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=2, frameon=False)
+    state_axes[-1].set_xlabel("time (s)")
+    norm_ax.set_xlabel("time (s)")
+    state_fig.suptitle(f"Pendubot state comparison{title_suffix}")
+    state_fig.set_label(f"{filename_prefix}_states")
+    norm_fig.suptitle(f"Pendubot state norm comparison{title_suffix}")
+    norm_fig.set_label(f"{filename_prefix}_state_norm")
 
     fig, axs = plt.subplots(2, 1, sharex=True, figsize=(8, 7))
     figures.append(fig)
