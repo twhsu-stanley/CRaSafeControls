@@ -3,9 +3,10 @@ __pycache__/
 *.pyc
 **/__pycache__/*.pyc
 
+# Keep local test suites out of new Git additions, including bundled CCM tests.
+tests/
+
 *.pkl
 *.png
 *.pdf
-
-plot_planar_quad_craccm_olacp_results.py
-plot_toy_craccm_olacp_results.py
+*.txt

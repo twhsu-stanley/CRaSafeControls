@@ -72,21 +72,6 @@ class Pendubot(ControlAffineSystem):
             params.get("L_w", 0.5 * self.length_1)
         )
         self.drag_coefficient = float(params.get("c_w", 0.0))
-        self.wind_velocity_fcn = params.get(
-            "wind_velocity", lambda t: np.zeros(2)
-        )
-        if not callable(self.wind_velocity_fcn):
-            wind_velocity = np.asarray(
-                self.wind_velocity_fcn, dtype=float
-            ).reshape(2)
-            self.wind_velocity_fcn = lambda t: wind_velocity
-
-        self.true_uncertainty_fcn = params.get("true_uncertainty")
-        if (
-            self.true_uncertainty_fcn is not None
-            and not callable(self.true_uncertainty_fcn)
-        ):
-            raise TypeError("true_uncertainty must be callable as w(x, t)")
 
         positive_parameters = {
             "m1": self.mass_1,
@@ -273,12 +258,10 @@ class Pendubot(ControlAffineSystem):
         self.Theta_hat = Theta_hat.copy()
         self._invalidate_riccati_cache()
 
-    def wind_torque(self, x, t=0.0):
+    def wind_torque(self, x, wind_velocity):
         """Return the generalized torque from wind acting on link one"""
         q1, _, q1_dot, _ = np.asarray(x, dtype=float).reshape(self.xdim)
-        wind_velocity = np.asarray(
-            self.wind_velocity_fcn(t), dtype=float
-        ).reshape(2)
+        wind_velocity = np.asarray(wind_velocity, dtype=float).reshape(2)
         relative_velocity = np.array(
             [
                 wind_velocity[0]
@@ -297,36 +280,16 @@ class Pendubot(ControlAffineSystem):
         )
         return np.array([actuated_torque, 0.0])
 
-    def true_trim_input(self, t=0.0):
-        """Return the unknown physical input that trims the upright state"""
-        return -float(self.wind_torque(np.zeros(self.xdim), t)[0])
-
-    def true_uncertainty(self, x, t=0.0):
-        """Return the damping, gravity, and wind acceleration mismatch"""
-        x = np.asarray(x, dtype=float).reshape(self.xdim)
-        if self.true_uncertainty_fcn is not None:
-            uncertainty = np.asarray(
-                self.true_uncertainty_fcn(x, t), dtype=float
-            )
-        else:
-            q, q_dot = x[:2], x[2:]
-            generalized_mismatch = (
-                (self.damping - self.true_damping) * q_dot
-                + (self.true_grav - self.grav) * self.gravity_shape(q)
-                + self.wind_torque(x, t)
-            )
-            acceleration_mismatch = np.linalg.solve(
-                self.mass_matrix(q), generalized_mismatch
-            )
-            uncertainty = np.hstack((np.zeros(2), acceleration_mismatch))
-
-        if uncertainty.shape != (self.xdim,):
-            raise ValueError(
-                f"true_uncertainty(x, t) must return shape ({self.xdim},)"
-            )
-        if not np.all(np.isfinite(uncertainty)):
-            raise ValueError("true_uncertainty(x, t) must be finite")
-        return uncertainty
+    def uncertainty_model(self, x, t, wind_velocity):
+        """Return the gravity, damping, and scheduled wind acceleration mismatch."""
+        q, q_dot = x[:2], x[2:]
+        generalized_mismatch = (
+            (self.damping - self.true_damping) * q_dot
+            + (self.true_grav - self.grav) * self.gravity_shape(q)
+            + self.wind_torque(x, wind_velocity)
+        )
+        acceleration_mismatch = np.linalg.solve(self.mass_matrix(q), generalized_mismatch)
+        return np.hstack((np.zeros(2), acceleration_mismatch))
 
     def dynamics(self, x, u, t=0.0):
         x = np.asarray(x, dtype=float).reshape(self.xdim)

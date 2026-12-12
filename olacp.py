@@ -49,8 +49,8 @@ class OLACP:
     ):
         if N_cal < 30:
             raise ValueError("N_cal must be at least 30")
-        if acp_lr <= 0.0:
-            raise ValueError("acp_lr must be positive")
+        if not np.isfinite(acp_lr) or acp_lr <= 0.0:
+            raise ValueError("acp_lr must be finite and positive")
         if delta_target >= 1.0 or delta_target <= 0.0:
             raise ValueError("delta_target must be in (0,1)")
         if delta_init >= 1.0 or delta_init <= 0.0:
@@ -190,21 +190,15 @@ class OLACP:
             maxlen=self.buffer_maxlen,
         )
 
-    def compute_score(self, a_ub, a_lb):
-        """
-        1. Fit the true (fictitious) parameter by solving the constrained least squares: 
-                a_k = argmin_a sum_{t in I_k} ||Y(x_t) a - w_t||_2^2
-                    s.t. a_lb <= a <= a_ub
-           
-        2. Compute the score: 
-                s_k = sup_{t in I_k} ||Y(x_t) a_k - w_t||_2
-        """
-
-        if len(self._w_buffer) == 0:
-            raise ValueError("Call estimate_uncertainty() before compute_score()")
+    def _check_uncertainty_buffers(self):
+        if not self._w_buffer:
+            raise ValueError("Call estimate_uncertainty() before fitting or scoring")
         if len(self._Y_buffer) != len(self._w_buffer):
             raise ValueError("Y and uncertainty buffers have inconsistent lengths")
 
+    def fit_parameter(self, a_ub, a_lb):
+        """Fit and store a_k using bounded least squares on the current interval."""
+        self._check_uncertainty_buffers()
         parameter_dimension = self._Y_buffer[0].shape[1]
         a_lb = np.asarray(a_lb, dtype=float)
         a_ub = np.asarray(a_ub, dtype=float)
@@ -219,23 +213,21 @@ class OLACP:
         a_lb = float(a_lb.item()) if a_lb.size == 1 else a_lb.reshape(-1)
         a_ub = float(a_ub.item()) if a_ub.size == 1 else a_ub.reshape(-1)
 
-        # Fit the fictitious true parameter a_k.
-        Y_stack = np.vstack(self._Y_buffer) # shape: (#sample * xdim, adim)
-        w_stack = np.hstack(self._w_buffer) # shape: (#sample * xdim, )
-        
-        result = lsq_linear(Y_stack, w_stack, bounds=(a_lb, a_ub))
-        self.a_k = result.x
-        #a_k, *_ = np.linalg.lstsq(Y_stack, w_stack, rcond=None)
-        #self.a_k = a_k
+        Y_stack = np.vstack(self._Y_buffer)
+        w_stack = np.hstack(self._w_buffer)
+        self.a_k = lsq_linear(Y_stack, w_stack, bounds=(a_lb, a_ub)).x
 
-        # Compute the score s_k
+    def compute_score(self, a_k=None):
+        """Score the interval residual for a_k, or the full uncertainty if a_k is omitted."""
+        self._check_uncertainty_buffers()
+        if a_k is None:
+            return np.linalg.norm(np.asarray(self._w_buffer), axis=1).max()
+
         residual_norms = []
         for Y_t, w_t in zip(self._Y_buffer, self._w_buffer):
-            r_t = Y_t @ self.a_k - w_t
+            r_t = Y_t @ a_k - w_t
             residual_norms.append(float(np.linalg.norm(r_t, ord=2)))
-        s_k = np.max(residual_norms)
-
-        return s_k
+        return np.max(residual_norms)
 
     def append_score(self, s_k):
         """Append the completed interval's score to the calibration window"""
@@ -260,7 +252,7 @@ class OLACP:
 
         if a_k is None:
             if not hasattr(self, "a_k"):
-                raise ValueError("Call compute_score() before update_representation()")
+                raise ValueError("Fit a_k before calling update_representation()")
             a_k = self.a_k
         a_k = np.asarray(a_k, dtype=float).reshape(-1)
 

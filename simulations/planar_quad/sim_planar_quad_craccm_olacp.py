@@ -5,7 +5,6 @@ import os
 import pickle
 import sys
 import time
-from datetime import datetime
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -24,49 +23,6 @@ length = 0.25
 mass = 0.486
 grav = 9.81
 inertia = 0.00383
-
-def noise_fcn(t):
-    """Return the nonparametric part of the physical uncertainty"""
-    return np.array(
-        [
-            0.0,
-            0.0,
-            0.0,
-            0.04 * np.sin(2.0 * np.pi * 0.67 * t + 0.3),
-            0.03 * np.cos(2.0 * np.pi * 0.41 * t + 0.1),
-            0.0,
-        ]
-    )
-
-
-def true_uncertainty_fcn(x, t, schedule):
-    """Return true uncertainty w(t,x): wind-drag uncertainty + noise"""
-    _, _, phi, vx, vz, _ = np.asarray(x, dtype=float).reshape(PLANAR_QUAD.xdim)
-    schedule = np.asarray(schedule, dtype=float).reshape(2)
-    noise = noise_fcn(t)
-    if not np.all(np.isfinite(schedule)) or not np.all(np.isfinite(noise)):
-        raise ValueError("uncertainty schedules and noise must be finite")
-
-    wind_x, wind_z = schedule
-    beta_x = 0.015
-    beta_z = 0.03
-
-    v_rel_x = vx - wind_x * np.cos(phi) - wind_z * np.sin(phi)
-    v_rel_z = vz + wind_x * np.sin(phi) - wind_z * np.cos(phi)
-    force_w_x = -beta_x * v_rel_x * np.abs(v_rel_x)
-    force_w_z = -beta_z * v_rel_z * np.abs(v_rel_z)
-
-    return np.array(
-        [
-            0.0,
-            0.0,
-            0.0,
-            force_w_x / mass + noise[3],
-            force_w_z / mass + noise[4],
-            0.0,
-        ]
-    )
-
 
 def pretraining_control(x, t, config):
     """Return a stabilizing, persistently exciting two-rotor input"""
@@ -106,12 +62,13 @@ def pretraining_control(x, t, config):
 
 
 def run_pretraining(system, olacp, config, plot=True):
-    """Pretrain the representation and fill the OLACP calibration window"""
+    """Pretrain the representation and collect initial OLACP calibration scores."""
     K_pre = config["K_pre"]
     B = config["B"]
     I_length = config["I_length"]
     dt = config["dt"]
     interval_duration = config["interval_duration"]
+    expected_score_count = min(len(olacp.S_cal) + K_pre, config["N_cal"])
     t_pre = np.arange(K_pre * I_length, dtype=float) * dt
 
     indices = np.arange(K_pre, dtype=float)
@@ -122,10 +79,10 @@ def run_pretraining(system, olacp, config, plot=True):
     def schedule_index(t):
         return min(int(np.floor(max(float(t), 0.0) / interval_duration)), K_pre - 1)
 
-    def true_uncertainty(x, t):
-        return true_uncertainty_fcn(x, t, schedule_values[:, schedule_index(t)])
+    def uncertainty_schedule(t):
+        return {"wind_velocity": schedule_values[:, schedule_index(t)], "mass": mass}
 
-    system.true_uncertainty_fcn = true_uncertainty
+    system.uncertainty_schedule = uncertainty_schedule
     system.set_representation(olacp.Theta)
     x = config["pretrain_initial_state"].copy()
     x_hist = np.zeros((len(t_pre), system.xdim))
@@ -134,7 +91,7 @@ def run_pretraining(system, olacp, config, plot=True):
     theta_hist = np.zeros((K_pre + 1,) + olacp.Theta.shape)
     theta_hist[0] = olacp.Theta
     score_hist = np.zeros(K_pre)
-    prediction_error_hist = np.full(len(t_pre), np.nan)
+    total_uncertainty_score_hist = np.zeros(K_pre)
     true_uncertainty_hist = np.full((len(t_pre), system.xdim), np.nan)
     fitted_uncertainty_hist = np.full((len(t_pre), system.xdim), np.nan)
 
@@ -164,10 +121,10 @@ def run_pretraining(system, olacp, config, plot=True):
                 x = solution.y[:, -1]
 
         olacp.estimate_uncertainty(dt)
-        score = float(olacp.compute_score(system.a_ub, system.a_lb))
+        olacp.fit_parameter(system.a_ub, system.a_lb)
+        score = float(olacp.compute_score(olacp.a_k))
         interval_true = np.asarray(olacp._w_buffer, dtype=float)
         interval_fitted = np.asarray([Y_t @ olacp.a_k for Y_t in olacp._Y_buffer])
-        interval_error = np.sum((interval_fitted - interval_true) ** 2, axis=1)
         olacp.append_score(score)
         representation_update = olacp.update_representation()
         if representation_update is not None:
@@ -176,21 +133,22 @@ def run_pretraining(system, olacp, config, plot=True):
         interval_start = interval_index * I_length
         interval_slice = slice(interval_start, interval_start + I_length)
         a_k_hist[interval_slice] = olacp.a_k
-        prediction_error_hist[interval_slice] = interval_error
         true_uncertainty_hist[interval_slice] = interval_true
         fitted_uncertainty_hist[interval_slice] = interval_fitted
         score_hist[interval_index] = score
+        total_uncertainty_score_hist[interval_index] = olacp.compute_score()
         theta_hist[interval_index + 1] = olacp.Theta
         olacp.clear_buffers()
 
-    if len(olacp.S_cal) != config["N_cal"]:
-        raise RuntimeError("Pretraining did not fill the calibration window")
+    if len(olacp.S_cal) != expected_score_count:
+        raise RuntimeError("Pretraining produced an unexpected number of calibration scores")
     if olacp._representation_intervals:
         raise RuntimeError("Pretraining left an incomplete representation block")
     if not np.allclose(system.Theta_hat, olacp.Theta):
         raise RuntimeError("The trained representation was not installed in the planar quadrotor")
 
     quantile = olacp.compute_quantile()
+    uncertainty_fitting_error = np.sum((fitted_uncertainty_hist - true_uncertainty_hist)**2, axis=1)
     history = {
         "t": t_pre,
         "x_hist": x_hist,
@@ -198,7 +156,8 @@ def run_pretraining(system, olacp, config, plot=True):
         "a_k_hist": a_k_hist,
         "theta_hist": theta_hist,
         "score_hist": score_hist,
-        "prediction_error_hist": prediction_error_hist,
+        "total_uncertainty_score_hist": total_uncertainty_score_hist,
+        "uncertainty_fitting_error": uncertainty_fitting_error,
         "true_uncertainty_hist": true_uncertainty_hist,
         "fitted_uncertainty_hist": fitted_uncertainty_hist,
         "uncertainty_schedule_values": schedule_values,
@@ -209,6 +168,9 @@ def run_pretraining(system, olacp, config, plot=True):
     )
 
     if plot:
+        results_directory = Path(__file__).resolve().parent / "results"
+        results_directory.mkdir(exist_ok=True)
+
         fig, axs = plt.subplots(3, 2, sharex=True, figsize=(8, 6))
         for state_index, ax in enumerate(axs.flat):
             ax.plot(t_pre, x_hist[:, state_index])
@@ -217,6 +179,9 @@ def run_pretraining(system, olacp, config, plot=True):
         axs[-1, 0].set_xlabel("time (s)")
         axs[-1, 1].set_xlabel("time (s)")
         fig.suptitle("Pretraining: states")
+        fig.savefig(
+            results_directory / "planar_quad_pretraining_states.png", dpi=300, bbox_inches="tight"
+        )
 
         fig, axs = plt.subplots(system.udim, 1, sharex=True, figsize=(8, 5))
         for input_index, ax in enumerate(np.atleast_1d(axs)):
@@ -225,6 +190,9 @@ def run_pretraining(system, olacp, config, plot=True):
             ax.grid(True)
         np.atleast_1d(axs)[-1].set_xlabel("time (s)")
         fig.suptitle("Pretraining: control inputs")
+        fig.savefig(
+            results_directory / "planar_quad_pretraining_controls.png", dpi=300, bbox_inches="tight"
+        )
 
         fig, axs = plt.subplots(system.theta_shape[0], system.theta_shape[1], sharex=True, figsize=(8, 6))
         for i in range(system.theta_shape[0]):
@@ -235,6 +203,11 @@ def run_pretraining(system, olacp, config, plot=True):
                 ax.grid(True)
         axs[-1, 0].set_xlabel("time (s)")
         fig.suptitle("Pretraining: representation parameters (Theta)")
+        fig.savefig(
+            results_directory / "planar_quad_pretraining_representation.png",
+            dpi=300,
+            bbox_inches="tight",
+        )
 
         fig, axs = plt.subplots(system.adim, 1, sharex=True, figsize=(8, 6))
         for i, ax in enumerate(np.atleast_1d(axs)):
@@ -243,6 +216,11 @@ def run_pretraining(system, olacp, config, plot=True):
             ax.grid(True)
         np.atleast_1d(axs)[-1].set_xlabel("time (s)")
         fig.suptitle("Pretraining: fitted parameters (a_k)")
+        fig.savefig(
+            results_directory / "planar_quad_pretraining_fitted_parameters.png",
+            dpi=300,
+            bbox_inches="tight",
+        )
 
         fig, axs = plt.subplots(2, 1, sharex=True, figsize=(8, 6))
         for ax, component in zip(axs, (3, 4)):
@@ -253,109 +231,26 @@ def run_pretraining(system, olacp, config, plot=True):
             ax.legend()
         axs[-1].set_xlabel("time (s)")
         fig.suptitle(r"Pretraining: $Y_\Theta(x)a_k$ versus true uncertainty")
+        fig.savefig(
+            results_directory / "planar_quad_pretraining_uncertainty_fit.png",
+            dpi=300,
+            bbox_inches="tight",
+        )
 
         fig, ax = plt.subplots(figsize=(8, 4))
-        ax.semilogy(t_pre, np.maximum(prediction_error_hist, 1e-16))
+        ax.semilogy(t_pre, np.maximum(uncertainty_fitting_error, 1e-16))
         ax.set_xlabel("time (s)")
-        ax.set_ylabel("squared prediction error")
+        ax.set_ylabel("squared uncertainty fitting error")
         ax.grid(True)
+        fig.savefig(
+            results_directory / "planar_quad_pretraining_prediction_loss.png",
+            dpi=300,
+            bbox_inches="tight",
+        )
 
         plt.show()
 
     return olacp, history
-
-
-def plan_nominal_trajectory(system, config, plot=True):
-    """Plan one nominal trajectory through the configured interval waypoints."""
-    interval_count = int(config["K"])
-    interval_steps = int(config["I_length"])
-    if interval_count < 1 or interval_steps < 1:
-        raise ValueError("K and I_length must be positive")
-
-    waypoints = np.asarray(config["nominal_waypoints"], dtype=float)
-    expected_shape = (interval_count + 1, 2)
-    if waypoints.shape != expected_shape:
-        raise ValueError(f"nominal_waypoints must have shape {expected_shape}")
-    if not np.all(np.isfinite(waypoints)):
-        raise ValueError("nominal_waypoints must be finite")
-    x_init = np.asarray(config["reference_initial_state"], dtype=float).reshape(system.xdim)
-    if not np.all(np.isfinite(x_init)) or not np.allclose(x_init[:2], waypoints[0]):
-        raise ValueError("reference_initial_state must be finite and start at the first waypoint")
-
-    horizon_steps = interval_count * interval_steps
-    planner = MotionPlanner(
-        system=system,
-        dt=config["dt"],
-        Q=config["motion_planner_Q"],
-        R=config["motion_planner_R"],
-        Q_terminal=config["motion_planner_Q_terminal"],
-        u_min=np.asarray(system.params["u_min"], dtype=float).reshape(system.udim),
-        u_max=np.asarray(system.params["u_max"], dtype=float).reshape(system.udim),
-        output_matrix=np.eye(2, system.xdim),
-    )
-    hover_input = 0.5 * system.mass * system.grav * np.ones(system.udim)
-    u_guess = np.repeat(hover_input[:, None], horizon_steps, axis=1)
-    t_x = config["dt"] * np.arange(horizon_steps + 1)
-    x_guess = np.repeat(x_init[:, None], horizon_steps + 1, axis=1)
-    waypoint_cost_guide = build_waypoint_cost_guide(waypoints, config["interval_duration"])
-    x_guess[:2] = waypoint_cost_guide(t_x)
-
-    x_d, u_d = planner.plan_nominal_through_waypoints(
-        waypoints,
-        interval_steps,
-        x_guess,
-        u_guess,
-        hover_input,
-        x_init=x_init,
-        output_reference=waypoint_cost_guide,
-    )
-    
-    t_u = t_x[:-1]
-    waypoint_indices = interval_steps * np.arange(interval_count + 1)
-    regressor_norm = np.asarray(
-        [
-            np.linalg.norm(system.Y(x_d[:, index]), ord="fro")
-            for index in range(horizon_steps + 1)
-        ]
-    )
-    maximum_regressor_norm = float(np.max(regressor_norm))
-    print(f"Nominal plan complete: max ||Y_Theta(x_d)||_F={maximum_regressor_norm:.3e}")
-
-    if plot:
-        fig, axs = plt.subplots(3, 2, sharex=True, figsize=(8, 6))
-        waypoint_times = config["interval_duration"] * np.arange(interval_count + 1)
-        for state_index, ax in enumerate(axs.flat):
-            ax.plot(t_x, x_d[state_index])
-            if state_index < 2:
-                ax.plot(waypoint_times, waypoints[:, state_index], "o")
-            ax.set_ylabel(rf"$x_{state_index + 1}$")
-            ax.grid(True)
-        axs[-1, 0].set_xlabel("time (s)")
-        axs[-1, 1].set_xlabel("time (s)")
-        fig.suptitle("Nominal trajectory")
-
-        fig, ax = plt.subplots(1, 1, sharex=True, figsize=(8, 6))
-        waypoint_times = config["interval_duration"] * np.arange(interval_count + 1)
-        ax.plot(x_d[0], x_d[1])
-        ax.plot(waypoints[:, 0], waypoints[:, 1], "o")
-        ax.set_xlabel("x (m)")
-        ax.set_ylabel("z (m)")
-        ax.grid(True)
-        fig.suptitle("Nominal x-z trajectory")
-
-        plt.show()
-
-    return {
-        "t_x": t_x,
-        "t_u": t_u,
-        "x_d": x_d,
-        "u_d": u_d,
-        "waypoints": waypoints.copy(),
-        "waypoint_indices": waypoint_indices,
-        "interp_x_d": interp1d(t_x, x_d, axis=1, bounds_error=False, fill_value="extrapolate"),
-        "interp_u_d": interp1d(t_u, u_d, axis=1, bounds_error=False, fill_value="extrapolate"),
-    }
-
 
 
 def build_waypoint_cost_guide(waypoints, interval_duration):
@@ -392,25 +287,35 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     def schedule_index(t):
         return min(int(np.floor(max(float(t), 0.0) / interval_duration)), K - 1)
 
-    def true_uncertainty(x, t):
-        return true_uncertainty_fcn(x, t, schedule_values[:, schedule_index(t)])
+    def uncertainty_schedule(t):
+        return {"wind_velocity": schedule_values[:, schedule_index(t)], "mass": mass}
 
-    system.true_uncertainty_fcn = true_uncertainty
+    system.uncertainty_schedule = uncertainty_schedule
     online_olacp.clear_buffers()
     if online_olacp._representation_intervals:
         raise RuntimeError("The pretrained OLACP contains an incomplete representation block")
     online_olacp.Y_Theta = system.Y_Theta
     online_olacp.representation_loss_gradient = system.representation_loss_gradient
+    if not use_adaptive:
+        online_olacp.a_k = np.zeros(system.adim)
     system.set_representation(online_olacp.Theta)
-    system.cp_quantile = online_olacp.compute_quantile()
+    initial_quantile = None
+    if use_cp:
+        initial_quantile = online_olacp.compute_quantile()
+        system.cp_quantile = initial_quantile
+    else:
+        online_olacp.S_cal.clear()
+        online_olacp.Q_k = None
     if np.shares_memory(system.Theta_hat, online_olacp.Theta):
         raise RuntimeError("The system and OLACP must own independent Theta arrays")
 
     I_length = config["I_length"]
     dt = config["dt"]
     t_full = np.arange(K * I_length, dtype=float) * dt
-    t_hist = np.arange(len(t_full) + 1, dtype=float) * dt
-    run_label = label or f"CP={bool(use_cp)}, adaptive={bool(use_adaptive)}"
+    t_hist = t_full.copy()
+    run_label = label or (
+        f"{'ACP' if use_cp else 'No ACP'} + {'adaptive' if use_adaptive else 'non-adaptive'}"
+    )
     waypoints = np.asarray(config["nominal_waypoints"], dtype=float)
     if waypoints.shape != (K + 1, 2) or not np.all(np.isfinite(waypoints)):
         raise ValueError(f"nominal_waypoints must be finite with shape {(K + 1, 2)}")
@@ -478,8 +383,7 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         system.dW_dai_fcn,
     )
 
-    control_sample_count = len(t_full)
-    sample_count = control_sample_count + 1  # Leave space for an early-stop terminal sample.
+    sample_count = len(t_full)
     x_hist = np.zeros((sample_count, system.xdim))
     x_d_hist = np.zeros_like(x_hist)
     u_hist = np.full((sample_count, system.udim), np.nan)
@@ -487,20 +391,17 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     energy_hist = np.full(sample_count, np.nan)
     slack_hist = np.full(sample_count, np.nan)
     a_hat_hist = np.zeros((sample_count, system.adim))
-    a_k_hist = np.full((sample_count, system.adim), np.nan)
+    a_k_hist = np.full_like(a_hat_hist, np.nan if use_adaptive else 0.0)
     rho_hist = np.zeros(sample_count)
     nu_hist = np.zeros(sample_count)
-    quantile_hist = np.zeros(sample_count)
+    quantile_hist = np.zeros(sample_count if use_cp else 0)
     theta_hist = np.zeros((sample_count,) + online_olacp.Theta.shape)
     true_uncertainty_hist = np.full((sample_count, system.xdim), np.nan)
-    fitted_uncertainty_hist = np.full((sample_count, system.xdim), np.nan)
+    fitted_uncertainty_hist = np.full_like(true_uncertainty_hist, np.nan if use_adaptive else 0.0)
     mpc_solve_time_hist = np.zeros(sample_count)
     mpc_replan_hist = np.zeros(sample_count, dtype=bool)
     mpc_iterations_hist = np.full(sample_count, np.nan)
     mpc_horizon_steps_hist = np.full(sample_count, np.nan)
-    reference_times = [0.0]
-    reference_states = [x_d.copy()]
-    reference_inputs = []
     interval_times = []
     score_hist = []
     delta_hist = []
@@ -526,10 +427,9 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         a_hat_hist[index] = terminal_a_hat
         rho_hist[index] = terminal_rho
         nu_hist[index] = system.nu_ccm(terminal_rho)
-        quantile_hist[index] = system.cp_quantile
+        if use_cp:
+            quantile_hist[index] = system.cp_quantile
         theta_hist[index] = system.Theta_hat
-        if np.all(np.isfinite(terminal_x)):
-            true_uncertainty_hist[index] = system.true_uncertainty(terminal_x, sample_time)
         return terminal_x, terminal_a_hat, terminal_rho, terminal_x_d
 
     def dynamics_with_reference(tau, state, held_u, held_u_d):
@@ -566,13 +466,13 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         mpc_horizon_steps_hist[sample_index] = planner.last_mpc_stats["horizon_steps"]
         input_index = (sample_index - plan_start_step) // int(round(mpc_dt / dt))
         u_d = predicted_inputs[:, input_index].copy()
-        reference_inputs.append(u_d.copy())
         x_hist[sample_index] = x
         x_d_hist[sample_index] = x_d
         a_hat_hist[sample_index] = a_hat
         rho_hist[sample_index] = rho
         nu_hist[sample_index] = system.nu_ccm(rho)
-        quantile_hist[sample_index] = system.cp_quantile
+        if use_cp:
+            quantile_hist[sample_index] = system.cp_quantile
         theta_hist[sample_index] = system.Theta_hat
 
         u, slack = system.ctrl_craccm(
@@ -590,86 +490,93 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         energy_hist[sample_index] = system.Erem
         slack_hist[sample_index] = float(slack)
         xdot = system.dynamics(x, u, t)
-        online_olacp.add_data_to_buffers(x, system.dynamics_nominal(x, u), xdot=xdot)
+        xdot_nom = system.dynamics_nominal(x, u)
+        online_olacp.add_data_to_buffers(x, xdot_nom, xdot=xdot)
+        true_uncertainty_hist[sample_index] = xdot - xdot_nom
 
-        next_time = (sample_index + 1) * dt
-        solution = solve_ivp(
-            lambda tau, state: dynamics_with_reference(tau, state, u, u_d),
-            (t, next_time),
-            x_ext,
-            method="RK45",
-            rtol=1e-7,
-            atol=1e-9,
-            t_eval=[next_time],
-            events=rho_divergence_event if use_adaptive else None,
-        )
-        if use_adaptive and solution.t_events[0].size:
-            x_ext = solution.y_events[0][-1]
-            status = "diverged"
-            failure_reason = "rho_divergence"
-            failure_time = float(solution.t_events[0][-1])
-            failure_rho = float(x_ext[rho_index])
-            last_sample_index = sample_index + 1
-            x, a_hat, rho, x_d = record_terminal_sample(
-                last_sample_index, failure_time, x_ext, u, u_d, slack
+        if sample_index < len(t_full) - 1:
+            next_time = t_full[sample_index + 1]
+            solution = solve_ivp(
+                lambda tau, state: dynamics_with_reference(tau, state, u, u_d),
+                (t, next_time),
+                x_ext,
+                method="RK45",
+                rtol=1e-7,
+                atol=1e-9,
+                t_eval=[next_time],
+                events=rho_divergence_event if use_adaptive else None,
             )
-            reference_times.append(failure_time)
-            reference_states.append(x_d.copy())
-            break
-        if not solution.success:
-            raise RuntimeError(
-                f"{run_label}: extended dynamics failed at t={t:.3f}: {solution.message}"
-            )
-        x_ext = solution.y[:, -1]
-        x = x_ext[:system.xdim]
-        a_hat = x_ext[system.xdim:rho_index]
-        rho = float(x_ext[rho_index])
-        x_d = x_ext[adaptive_state_size:]
-        reference_times.append(next_time)
-        reference_states.append(x_d.copy())
-
-        rho_diverged = not np.isfinite(rho) or abs(rho) >= rho_divergence_threshold
-        state_is_finite = np.all(np.isfinite(x_ext))
-        state_norm_diverged = np.linalg.norm(x) > config["x_norm_divergence_threshold"]
-        if rho_diverged or not state_is_finite or state_norm_diverged:
-            status = "diverged"
-            failure_time = next_time
-            failure_rho = rho
-            if rho_diverged:
+            if use_adaptive and solution.t_events[0].size:
+                x_ext = solution.y_events[0][-1]
+                status = "diverged"
                 failure_reason = "rho_divergence"
-            elif not state_is_finite:
-                failure_reason = "nonfinite_extended_state"
-            else:
-                failure_reason = "state_norm"
-            last_sample_index = sample_index + 1
-            x, a_hat, rho, x_d = record_terminal_sample(
-                last_sample_index, failure_time, x_ext, u, u_d, slack
-            )
-            break
+                failure_time = float(solution.t_events[0][-1])
+                failure_rho = float(x_ext[rho_index])
+                last_sample_index = sample_index + 1
+                x, a_hat, rho, x_d = record_terminal_sample(
+                    last_sample_index, failure_time, x_ext, u, u_d, slack
+                )
+                break
+            if not solution.success:
+                raise RuntimeError(
+                    f"{run_label}: extended dynamics failed at t={t:.3f}: {solution.message}"
+                )
+            x_ext = solution.y[:, -1]
+            x = x_ext[:system.xdim]
+            a_hat = x_ext[system.xdim:rho_index]
+            rho = float(x_ext[rho_index])
+            x_d = x_ext[adaptive_state_size:]
+
+            rho_diverged = not np.isfinite(rho) or abs(rho) >= rho_divergence_threshold
+            state_is_finite = np.all(np.isfinite(x_ext))
+            state_norm_diverged = np.linalg.norm(x) > config["x_norm_divergence_threshold"]
+            if rho_diverged or not state_is_finite or state_norm_diverged:
+                status = "diverged"
+                failure_time = next_time
+                failure_rho = rho
+                if rho_diverged:
+                    failure_reason = "rho_divergence"
+                elif not state_is_finite:
+                    failure_reason = "nonfinite_extended_state"
+                else:
+                    failure_reason = "state_norm"
+                last_sample_index = sample_index + 1
+                x, a_hat, rho, x_d = record_terminal_sample(
+                    last_sample_index, failure_time, x_ext, u, u_d, slack
+                )
+                break
 
         if (sample_index + 1) % I_length == 0:
             online_olacp.estimate_uncertainty(dt)
-            score = float(online_olacp.compute_score(system.a_ub, system.a_lb))
-            interval_true = np.asarray(online_olacp._w_buffer, dtype=float)
-            interval_fitted = np.asarray(
-                [Y_t @ online_olacp.a_k for Y_t in online_olacp._Y_buffer]
-            )
-            miscoverage = online_olacp.update_delta(score)
-            online_olacp.append_score(score)
-            representation_update = online_olacp.update_representation()
+            if use_adaptive:
+                online_olacp.fit_parameter(system.a_ub, system.a_lb)
+            if use_cp:
+                score = online_olacp.compute_score(online_olacp.a_k if use_adaptive else None)
+                miscoverage = online_olacp.update_delta(score)
+                online_olacp.append_score(score)
+                score_hist.append(score)
+                delta_hist.append(online_olacp.delta)
+                miscoverage_hist.append(miscoverage)
+                system.cp_quantile = online_olacp.compute_quantile()
             interval_start = sample_index - I_length + 1
             interval_slice = slice(interval_start, sample_index + 1)
-            a_k_hist[interval_slice] = online_olacp.a_k
-            true_uncertainty_hist[interval_slice] = interval_true
-            fitted_uncertainty_hist[interval_slice] = interval_fitted
+            if use_adaptive:
+                interval_fitted = np.asarray(
+                    [Y_t @ online_olacp.a_k for Y_t in online_olacp._Y_buffer]
+                )
+                a_k_hist[interval_slice] = online_olacp.a_k
+                fitted_uncertainty_hist[interval_slice] = interval_fitted
+
+            representation_update = online_olacp.update_representation() if use_adaptive else None
             interval_times.append(t)
-            score_hist.append(score)
-            delta_hist.append(online_olacp.delta)
-            miscoverage_hist.append(miscoverage)
             if representation_update is not None:
                 system.set_representation(representation_update["Theta"])
-            system.cp_quantile = online_olacp.compute_quantile()
             online_olacp.clear_buffers()
+
+    if status != "completed" and np.all(np.isfinite(x_hist[last_sample_index])):
+        true_uncertainty_hist[last_sample_index] = system.true_uncertainty(
+            x_hist[last_sample_index], t_hist[last_sample_index]
+        )
 
     used_slice = slice(0, last_sample_index + 1)
     t = t_hist[used_slice]
@@ -687,21 +594,19 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     theta_hist = theta_hist[used_slice]
     true_uncertainty_hist = true_uncertainty_hist[used_slice]
     fitted_uncertainty_hist = fitted_uncertainty_hist[used_slice]
+    uncertainty_fitting_error = np.sum((fitted_uncertainty_hist - true_uncertainty_hist)**2, axis=1)
     mpc_solve_time_hist = mpc_solve_time_hist[used_slice]
     mpc_replan_hist = mpc_replan_hist[used_slice]
     mpc_iterations_hist = mpc_iterations_hist[used_slice]
     mpc_horizon_steps_hist = mpc_horizon_steps_hist[used_slice]
 
-    reference_times = np.asarray(reference_times)
-    reference_states = np.asarray(reference_states).T
-    reference_inputs = np.asarray(reference_inputs).T
     waypoint_times = interval_duration * np.arange(K + 1)
     desired_trajectory = {
         "mode": "certainty_equivalent_dynamics_mpc",
-        "t_x": reference_times,
-        "t_u": reference_times[:-1],
-        "x_d": reference_states,
-        "u_d": reference_inputs,
+        "t_x": t,
+        "t_u": t[:-1],
+        "x_d": x_d_hist.T,
+        "u_d": u_d_hist[:-1].T,
         "waypoints": waypoints.copy(),
         "waypoint_times": waypoint_times,
         "mpc_horizon": mpc_horizon,
@@ -723,6 +628,7 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         "label": run_label,
         "use_cp": bool(use_cp),
         "use_adaptive": bool(use_adaptive),
+        "initial_quantile": initial_quantile,
         "t": t,
         "x_hist": x_hist,
         "x_d_hist": x_d_hist,
@@ -742,6 +648,7 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         "nu_hist": nu_hist,
         "quantile_hist": quantile_hist,
         "theta_hist": theta_hist,
+        "uncertainty_fitting_error": uncertainty_fitting_error,
         "true_uncertainty_hist": true_uncertainty_hist,
         "fitted_uncertainty_hist": fitted_uncertainty_hist,
         "interval_times": np.asarray(interval_times),
@@ -775,216 +682,35 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     return result
 
 
-def plot_craccm_results(results, desired_trajectory=None, file_format="png"):
-    """Compare each run against its reference and save figures in results as PNG or PDF."""
-    if file_format not in ("png", "pdf"):
-        raise ValueError('file_format must be "png" or "pdf"')
-    items = (
-        list(results.items())
-        if isinstance(results, dict)
-        else [(result["label"], result) for result in results]
-    )
-    if not items:
-        raise ValueError("At least one result is required")
-    trajectories = {}
-    for label, result in items:
-        trajectory = result.get("desired_trajectory")
-        if trajectory is None and desired_trajectory is not None:
-            if "x_d" in desired_trajectory:
-                trajectory = desired_trajectory
-            else:
-                trajectory = desired_trajectory[label]
-        if trajectory is None:
-            raise ValueError(f"{label}: no desired trajectory is available")
-        trajectories[label] = trajectory
-    reference = max((result for _, result in items), key=lambda result: len(result["t"]))
-    for label, result in items:
-        if result is reference:
-            continue
-        if not np.allclose(result["x_hist"][0], reference["x_hist"][0]):
-            raise RuntimeError(f"{label}: comparison initial state does not match")
-        if not np.allclose(
-            result["uncertainty_schedule_values"], reference["uncertainty_schedule_values"]
-        ):
-            raise RuntimeError(f"{label}: comparison uncertainty schedule does not match")
-
-    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
-    color_map = {label: colors[index % len(colors)] for index, (label, _) in enumerate(items)}
-    maximum_time = max(float(result["t"][-1]) for _, result in items)
-    figures = []
-    state_labels = ("x (m)", "z (m)", r"$\phi$ (rad)", r"$v_x$", r"$v_z$", r"$\dot\phi$")
-
-    fig, ax = plt.subplots(figsize=(8, 6))
-    figures.append(fig)
-    for label, result in items:
-        x_d_hist = result.get("x_d_hist")
-        if x_d_hist is None:
-            trajectory = trajectories[label]
-            x_d_hist = np.column_stack(
-                [np.interp(result["t"], trajectory["t_x"], state) for state in trajectory["x_d"]]
-            )
-        tracking_error = np.linalg.norm(result["x_hist"] - x_d_hist, axis=1)
-        ax.plot(result["t"], tracking_error, color=color_map[label], label=label)
-        if result["status"] != "completed":
-            ax.plot(result["t"][-1], tracking_error[-1], "x", color=color_map[label], markersize=9)
-    ax.set_xlabel("time (s)")
-    ax.set_ylabel(r"$\|x(t)-x_d(t)\|_2$")
-    ax.set_xlim(0.0, maximum_time)
-    ax.grid(True)
-    ax.legend()
-    fig.suptitle("Planar-quadrotor tracking error comparison")
-    fig.set_label("planar_quad_tracking_error")
-
-    fig, axs = plt.subplots(3, 1, sharex=True, figsize=(8, 7))
-    figures.append(fig)
-    for label, result in items:
-        color = color_map[label]
-        for input_index, ax in enumerate(axs[:2]):
-            ax.plot(
-                result["t"], result["u_hist"][:, input_index],
-                color=color, label=f"control: {label}",
-            )
-            ax.plot(
-                result["t"], result["u_d_hist"][:, input_index], "--",
-                color=color, label=f"reference: {label}",
-            )
-        axs[2].semilogy(
-            result["t"], np.maximum(result["slack_hist"], 1e-12), color=color, label=label
-        )
-    for input_index, ax in enumerate(axs[:2]):
-        ax.set_ylabel(rf"$u_{input_index + 1}$")
-    axs[2].set_ylabel("QP slack")
-    axs[2].set_xlabel("time (s)")
-    for ax in axs:
-        ax.set_xlim(0.0, maximum_time)
-        ax.grid(True)
-        ax.legend(fontsize="small")
-    fig.suptitle("Planar-quadrotor controls and QP slack comparison")
-    fig.set_label("planar_quad_control_slack")
-
-    for label, result in items:
-        color = color_map[label]
-        trajectory = trajectories[label]
-        setting_name = "".join(c if c.isalnum() else " " for c in label.lower())
-        setting_name = "_".join(setting_name.split())
-        fig, axs = plt.subplots(3, 2, sharex=True, figsize=(8, 6))
-        figures.append(fig)
-        for state_index, ax in enumerate(axs.flat):
-            ax.plot(trajectory["t_x"], trajectory["x_d"][state_index], "k--", label="desired")
-            ax.plot(result["t"], result["x_hist"][:, state_index], color=color, label="actual")
-            if result["status"] != "completed":
-                ax.plot(
-                    result["t"][-1], result["x_hist"][-1, state_index], "x",
-                    color=color, markersize=9,
-                )
-            ax.set_ylabel(state_labels[state_index])
-            ax.set_xlim(0.0, float(result["t"][-1]))
-            ax.grid(True)
-        axs[0, 0].legend()
-        axs[-1, 0].set_xlabel("time (s)")
-        axs[-1, 1].set_xlabel("time (s)")
-        fig.suptitle(f"{label}: Planar-quadrotor state tracking comparison")
-        fig.set_label(f"planar_quad_states_{setting_name}")
-
-        fig, ax = plt.subplots(figsize=(8, 6))
-        figures.append(fig)
-        ax.plot(trajectory["x_d"][0], trajectory["x_d"][1], "k--", label="desired")
-        waypoints = trajectory.get("waypoints")
-        if waypoints is not None:
-            ax.plot(waypoints[:, 0], waypoints[:, 1], "ko", markersize=3, label="waypoints")
-        ax.plot(result["x_hist"][:, 0], result["x_hist"][:, 1], color=color, label="actual")
-        if result["status"] != "completed":
-            ax.plot(
-                result["x_hist"][-1, 0], result["x_hist"][-1, 1], "x", color=color, markersize=9
-            )
-        ax.set_xlabel(state_labels[0])
-        ax.set_ylabel(state_labels[1])
-        ax.grid(True)
-        ax.legend()
-        fig.suptitle(f"{label}: Planar-quadrotor x-z position tracking comparison")
-        fig.set_label(f"planar_quad_trajectory_{setting_name}")
-
-        fig, axs = plt.subplots(4, 1, sharex=True, figsize=(8, 8))
-        figures.append(fig)
-        for parameter_index, ax in enumerate(axs[:2]):
-            ax.plot(result["t"], result["a_hat_hist"][:, parameter_index], color=color)
-            ax.plot(result["t"], result["a_k_hist"][:, parameter_index], "--", color=color)
-            ax.set_ylabel(rf"$a_{parameter_index + 1}$")
-            ax.grid(True)
-        axs[2].plot(result["t"], result["rho_hist"], color=color)
-        axs[3].plot(result["t"], result["nu_hist"], color=color)
-        axs[2].set_ylabel(r"$\rho$")
-        axs[3].set_ylabel(r"$\nu$")
-        axs[3].set_xlabel("time (s)")
-        axs[2].grid(True)
-        axs[3].grid(True)
-        fig.suptitle(f"{label}: CRaCCM adaptation and OLACP identification")
-        fig.set_label(f"planar_quad_adaptation_{setting_name}")
-
-        fig, axs = plt.subplots(3, 1, sharex=True, figsize=(8, 7))
-        figures.append(fig)
-        axs[0].step(result["interval_times"], result["score_hist"], where="post", label=r"$s_k$")
-        axs[0].step(result["t"], result["quantile_hist"], where="post", label=r"$Q_k$")
-        axs[1].step(result["interval_times"], result["delta_hist"], where="post")
-        axs[2].step(result["interval_times"], result["miscoverage_hist"], where="post")
-        axs[0].set_ylabel("score")
-        axs[1].set_ylabel(r"$\delta_k$")
-        axs[2].set_ylabel("miscoverage")
-        axs[2].set_xlabel("time (s)")
-        for ax in axs:
-            ax.grid(True)
-        axs[0].legend()
-        fig.suptitle(f"{label}: Algorithm 1")
-        fig.set_label(f"planar_quad_olacp_{setting_name}")
-
-    fig, axs = plt.subplots(2, 1, sharex=True, figsize=(8, 6))
-    figures.append(fig)
-    for ax, component in zip(axs, (3, 4)):
-        for label, result in items:
-            ax.plot(
-                result["t"], result["true_uncertainty_hist"][:, component],
-                color=color_map[label], label=f"true: {label}",
-            )
-            ax.plot(
-                result["t"],
-                result["fitted_uncertainty_hist"][:, component],
-                "--",
-                color=color_map[label],
-                label=rf"$Y_{{\Theta_j}}(x)a_k$: {label}",
-            )
-        ax.set_xlim(0.0, maximum_time)
-        ax.set_ylabel(rf"$w_{component + 1}$")
-        ax.grid(True)
-        ax.legend(fontsize="small")
-    axs[-1].set_xlabel("time (s)")
-    fig.suptitle(r"Planar-quadrotor: $Y_{\Theta_j}(x)a_k$ versus true uncertainty")
-    fig.set_label("planar_quad_uncertainty_fit")
-
-    plt.tight_layout()
-    results_directory = Path(__file__).resolve().parent / "results"
-    results_directory.mkdir(exist_ok=True)
-    for figure in figures:
-        filename = results_directory / f"{figure.get_label()}.{file_format}"
-        figure.savefig(filename, format=file_format, dpi=300, bbox_inches="tight")
-    print(f"Saved {len(figures)} {file_format.upper()} figures to {results_directory}")
-    plt.show()
-
-    return figures
-
-
 def main():
-    """Pretrain Algorithm 1 and compare three controllers with online waypoint references."""
+    """Pretrain Algorithm 1 and compare controllers with online waypoint references."""
     K_pre = 200
     N_cal = 80
     K = 20
-    B = 5
+    B = 4
     dt = 0.01
     interval_duration = 2.0
+    if not np.isfinite(dt) or dt <= 0.0:
+        raise ValueError("dt must be finite and positive")
+    if not np.isfinite(interval_duration) or interval_duration <= 0.0:
+        raise ValueError("interval_duration must be finite and positive")
     I_length = int(round(interval_duration / dt))
-    if K_pre < N_cal or K_pre % B != 0:
-        raise ValueError("K_pre must fill N_cal and contain complete representation blocks")
-    if I_length < 10 or not np.isclose(I_length * dt, interval_duration):
+
+    if not np.isclose(I_length * dt, interval_duration):
         raise ValueError("interval_duration must be an integer multiple of dt")
+    if I_length < 10:
+        raise ValueError("I_length must be at least 10")
+    if K < 1 or B < 1:
+        raise ValueError("K and B must be at least 1")
+    if N_cal < 30:
+        raise ValueError("N_cal must be at least 30")
+    if K_pre < 1 or K_pre % B != 0:
+        raise ValueError("K_pre must be a positive integer multiple of B")
+
+    acp_lr = 0.01
+    delta_target = 0.1
+    delta_init = 0.1
+    theta_seed = 42
 
     theta_lb = np.array([
         [-1.0, -1.0],
@@ -993,7 +719,7 @@ def main():
         [-0.5, -0.5]
     ]).reshape(PLANAR_QUAD.theta_shape)
     theta_ub = -theta_lb
-    theta_rng = np.random.default_rng(42)
+    theta_rng = np.random.default_rng(theta_seed)
     theta_init = theta_rng.uniform(theta_lb, theta_ub)
 
     a_lb = -1.0 * np.ones(PLANAR_QUAD.adim)
@@ -1035,6 +761,9 @@ def main():
         "dt": dt,
         "interval_duration": interval_duration,
         "I_length": I_length,
+        "acp_lr": acp_lr,
+        "delta_target": delta_target,
+        "delta_init": delta_init,
         "pretrain_excitation_amplitude": 2.0,
         "pretrain_excitation_frequency": 0.12,
         "pretrain_altitude": 5.0,
@@ -1061,10 +790,10 @@ def main():
     }
     base_params = {
         "Theta_init": theta_init.copy(),
-        "l": config["length"],
-        "m": config["mass"],
-        "g": config["grav"],
-        "J": config["inertia"],
+        "l": length,
+        "m": mass,
+        "g": grav,
+        "J": inertia,
         "Gamma_ccm": 0.25 * np.eye(PLANAR_QUAD.adim),
         "a_ub": a_ub,
         "a_lb": a_lb,
@@ -1079,23 +808,22 @@ def main():
         "dt": dt,
     }
 
-    pretrain_params = dict(base_params)
-    pretrain_params.update({"use_cp": False, "use_adaptive": False})
+    pretrain_params = dict(base_params, use_cp=False, use_adaptive=False)
     pretrain_system = PLANAR_QUAD(pretrain_params)
 
-    def representation_rate(update_index):
+    def representation_lr(update_index):
         return 1e-3 * np.exp(-0.02 * update_index)
 
     olacp = OLACP(
         [],
         N_cal=N_cal,
-        acp_lr=0.1,
-        delta_target=0.1,
-        delta_init=0.15,
+        acp_lr=acp_lr,
+        delta_target=delta_target,
+        delta_init=delta_init,
         buffer_maxlen=I_length,
         Theta_init=theta_init,
         representation_period=B,
-        representation_lr=representation_rate,
+        representation_lr=representation_lr,
         Theta_lb=theta_lb,
         Theta_ub=theta_ub,
         Y_Theta=pretrain_system.Y_Theta,
@@ -1105,38 +833,40 @@ def main():
     pretrained_olacp, pretraining_history = run_pretraining(
         pretrain_system, olacp, config, plot=True
     )
-    
     pretrained_theta = pretrained_olacp.Theta.copy()
     pretrained_a_k = pretrained_olacp.a_k.copy()
     pretrained_scores = np.asarray(pretrained_olacp.S_cal).copy()
     pretrained_delta = float(pretrained_olacp.delta)
+    pretrained_interval_index = int(pretrained_olacp.interval_index)
+    pretrained_update_index = int(pretrained_olacp.representation_update_index)
+
+    pretrained_total_scores = pretraining_history["total_uncertainty_score_hist"][-N_cal:]
     settings = (
-        ("CP + adaptive", True, True),
-        ("No CP + adaptive", False, True),
-        ("No CP + nonadaptive", False, False),
+        ("ACP + adaptive", True, True),
+        ("No ACP + adaptive", False, True),
+        ("ACP + non-adaptive", True, False),
+        ("No ACP + non-adaptive", False, False),
     )
     results = {}
     for label, use_cp, use_adaptive in settings:
-        run_params = dict(base_params)
-        run_params["Theta_init"] = pretrained_theta.copy()
-        run_params["use_cp"] = use_cp
-        run_params["use_adaptive"] = use_adaptive
+        run_params = dict(
+            base_params,
+            Theta_init=pretrained_theta.copy(),
+            use_cp=use_cp,
+            use_adaptive=use_adaptive,
+        )
         run_system = PLANAR_QUAD(run_params)
         run_olacp = copy.deepcopy(pretrained_olacp)
         if np.shares_memory(run_olacp.Theta, pretrained_olacp.Theta):
             raise RuntimeError(f"{label}: online and pretrained OLACP objects share Theta memory")
+        if use_cp and not use_adaptive:
+            run_olacp.S_cal.clear()
+            run_olacp.S_cal.extend(pretrained_total_scores)
 
-        # Run the simulation and store the results
         results[label] = run_craccm_simulation(
-            run_system,
-            run_olacp,
-            config,
-            use_cp,
-            use_adaptive,
-            label=label,
+            run_system, run_olacp, config, use_cp, use_adaptive, label=label
         )
 
-    # Check if the pretrained OLACP has been mutated by any of the simulations
     if not np.array_equal(pretrained_olacp.Theta, pretrained_theta):
         raise RuntimeError("A main simulation mutated the pretrained Theta")
     if not np.array_equal(pretrained_olacp.a_k, pretrained_a_k):
@@ -1145,28 +875,30 @@ def main():
         raise RuntimeError("A main simulation mutated the pretrained calibration set")
     if pretrained_olacp.delta != pretrained_delta:
         raise RuntimeError("A main simulation mutated the pretrained adaptive delta")
+    if pretrained_olacp.interval_index != pretrained_interval_index:
+        raise RuntimeError("A main simulation mutated the pretrained interval index")
+    if pretrained_olacp.representation_update_index != pretrained_update_index:
+        raise RuntimeError("A main simulation mutated the pretrained representation-update index")
 
-    desired_trajectories = {label: result["desired_trajectory"] for label, result in results.items()}
+    desired_trajectories = {
+        label: result["desired_trajectory"] for label, result in results.items()
+    }
 
-    # Save results to a file
-    timestamp = datetime.now().strftime("%Y_%m%d_%H%M%S_%f")
     results_directory = Path(__file__).resolve().parent / "results"
     results_directory.mkdir(exist_ok=True)
-    results_filename = results_directory / f"sim_planar_quad_craccm_results_{timestamp}.pkl"
-    with results_filename.open("xb") as f:
+    results_filename = results_directory / "sim_planar_quad_craccm_results.pkl"
+    with results_filename.open("wb") as stream:
         pickle.dump(
             {
                 "config": config,
                 "base_params": base_params,
+                "pretraining_history": pretraining_history,
                 "desired_trajectories": desired_trajectories,
                 "results": results,
             },
-            f,
+            stream,
         )
-
-    # Plot the results
-    plot_craccm_results(results, desired_trajectories)
-
+    print(f"Saved results to {results_filename}")
     return pretraining_history, desired_trajectories, results
 
 

@@ -5,7 +5,6 @@ import os
 import pickle
 import sys
 import warnings
-from datetime import datetime
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -18,12 +17,20 @@ from olacp import OLACP
 from systems.pendubot.pendubot import Pendubot
 
 
+def pretraining_control(system, x, t, config):
+    """Apply local LQR feedback with sinusoidal torque excitation."""
+    phase = 2.0 * np.pi * config["pretrain_excitation_frequency"] * t
+    excitation = config["pretrain_excitation_amplitude"] * np.sin(phase)
+    return system.local_lqr_control(x, system.a_center) + excitation
+
+
 def run_pretraining(system, olacp, config, plot=True):
-    """Pre-train the shared representation and fill the calibration dataset using OLACP"""
+    """Pretrain the representation and collect initial OLACP calibration scores."""
     K_pre = config["K_pre"]
     I_length = config["I_length"]
     dt = config["dt"]
     interval_duration = config["interval_duration"]
+    expected_score_count = min(len(olacp.S_cal) + K_pre, config["N_cal"])
     t_pre = np.arange(K_pre * I_length, dtype=float) * dt
 
     wind_indices = np.arange(K_pre)
@@ -37,11 +44,12 @@ def run_pretraining(system, olacp, config, plot=True):
     def schedule_index(t):
         return min(int(np.floor(max(float(t), 0.0) / interval_duration)), K_pre - 1)
 
-    def wind_velocity(t):
+    def uncertainty_schedule(t):
         index = schedule_index(t)
-        return np.array([horizontal_wind_schedule[index], vertical_wind_schedule[index]])
+        wind_velocity = np.array([horizontal_wind_schedule[index], vertical_wind_schedule[index]])
+        return {"wind_velocity": wind_velocity}
 
-    system.wind_velocity_fcn = wind_velocity
+    system.uncertainty_schedule = uncertainty_schedule
     system.set_representation(olacp.Theta)
     x = config["main_initial_state"].copy()
     x_hist = np.zeros((len(t_pre), system.xdim))
@@ -51,25 +59,19 @@ def run_pretraining(system, olacp, config, plot=True):
     theta_hist = np.zeros((K_pre + 1,) + olacp.Theta.shape)
     theta_hist[0] = olacp.Theta
     score_hist = np.zeros(K_pre)
-    prediction_error_hist = np.full(len(t_pre), np.nan)
+    total_uncertainty_score_hist = np.zeros(K_pre)
     true_uncertainty_hist = np.full((len(t_pre), system.xdim), np.nan)
     fitted_uncertainty_hist = np.full((len(t_pre), system.xdim), np.nan)
-    a_hat_0 = system.a_center.copy()
 
     for interval_index in range(K_pre):
         for interval_sample_index in range(I_length):
             sample_index = interval_index * I_length + interval_sample_index
             t = t_pre[sample_index]
-            excitation = config["pretrain_excitation_amplitude"] * np.sin(
-                2.0 * np.pi * config["pretrain_excitation_frequency"] * t
-            ) #+ config["pretrain_excitation_amplitude"] / 2.0 * np.sin(
-            #    2.0 * np.pi * config["pretrain_excitation_frequency"] * 2 * t
-            #)
-            u = system.local_lqr_control(x, a_hat_0) + excitation
+            u = pretraining_control(system, x, t, config)
 
             x_hist[sample_index] = x
             u_hist[sample_index] = float(u.item())
-            wind_hist[sample_index] = wind_velocity(t)
+            wind_hist[sample_index] = uncertainty_schedule(t)["wind_velocity"]
             xdot = system.dynamics(x, u, t)
             olacp.add_data_to_buffers(x, system.dynamics_nominal(x, u), xdot=xdot)
 
@@ -88,10 +90,10 @@ def run_pretraining(system, olacp, config, plot=True):
                 x = solution.y[:, -1]
 
         olacp.estimate_uncertainty(dt)
-        score = float(olacp.compute_score(system.a_ub, system.a_lb))
+        olacp.fit_parameter(system.a_ub, system.a_lb)
+        score = float(olacp.compute_score(olacp.a_k))
         interval_true = np.asarray(olacp._w_buffer, dtype=float)
         interval_fitted = np.asarray([Y_t @ olacp.a_k for Y_t in olacp._Y_buffer])
-        interval_error = np.sum((interval_fitted - interval_true) ** 2, axis=1)
         olacp.append_score(score)
         representation_update = olacp.update_representation()
         if representation_update is not None:
@@ -100,15 +102,15 @@ def run_pretraining(system, olacp, config, plot=True):
         interval_start = interval_index * I_length
         interval_slice = slice(interval_start, interval_start + I_length)
         a_k_hist[interval_slice] = olacp.a_k
-        prediction_error_hist[interval_slice] = interval_error
         true_uncertainty_hist[interval_slice] = interval_true
         fitted_uncertainty_hist[interval_slice] = interval_fitted
         score_hist[interval_index] = score
+        total_uncertainty_score_hist[interval_index] = olacp.compute_score()
         theta_hist[interval_index + 1] = olacp.Theta
         olacp.clear_buffers()
 
-    if len(olacp.S_cal) != config["N_cal"]:
-        raise RuntimeError("Pretraining did not fill the calibration window")
+    if len(olacp.S_cal) != expected_score_count:
+        raise RuntimeError("Pretraining produced an unexpected number of calibration scores")
     if olacp._representation_intervals:
         raise RuntimeError("Pretraining left an incomplete representation block")
     if not np.allclose(system.Theta_hat, olacp.Theta):
@@ -117,6 +119,7 @@ def run_pretraining(system, olacp, config, plot=True):
         raise RuntimeError("Pendubot pretraining left the prescribed local state region")
 
     quantile = olacp.compute_quantile()
+    uncertainty_fitting_error = np.sum((fitted_uncertainty_hist - true_uncertainty_hist)**2, axis=1)
     history = {
         "t": t_pre,
         "x_hist": x_hist,
@@ -125,7 +128,8 @@ def run_pretraining(system, olacp, config, plot=True):
         "a_k_hist": a_k_hist,
         "theta_hist": theta_hist,
         "score_hist": score_hist,
-        "prediction_error_hist": prediction_error_hist,
+        "total_uncertainty_score_hist": total_uncertainty_score_hist,
+        "uncertainty_fitting_error": uncertainty_fitting_error,
         "true_uncertainty_hist": true_uncertainty_hist,
         "fitted_uncertainty_hist": fitted_uncertainty_hist,
         "horizontal_wind_schedule": horizontal_wind_schedule,
@@ -143,6 +147,9 @@ def run_pretraining(system, olacp, config, plot=True):
     )
 
     if plot:
+        results_directory = Path(__file__).resolve().parent / "results"
+        results_directory.mkdir(exist_ok=True)
+
         state_labels = (
             r"$q_1$ (deg)",
             r"$q_2$ (deg)",
@@ -156,6 +163,9 @@ def run_pretraining(system, olacp, config, plot=True):
             ax.grid(True)
         axs[-1].set_xlabel("time (s)")
         fig.suptitle("Pretraining: states")
+        fig.savefig(
+            results_directory / "pendubot_pretraining_states.png", dpi=300, bbox_inches="tight"
+        )
 
         fig, axs = plt.subplots(2, 1, sharex=True, figsize=(8, 7))
         axs[0].plot(t_pre, u_hist)
@@ -168,6 +178,9 @@ def run_pretraining(system, olacp, config, plot=True):
         for ax in axs:
             ax.grid(True)
         fig.suptitle("Pretraining: torque and wind")
+        fig.savefig(
+            results_directory / "pendubot_pretraining_torque_wind.png", dpi=300, bbox_inches="tight"
+        )
 
         components = ((2, r"$w_3$"), (3, r"$w_4$"))
         fig, axs = plt.subplots(2, 1, sharex=True, figsize=(8, 7))
@@ -184,23 +197,31 @@ def run_pretraining(system, olacp, config, plot=True):
             ax.legend()
         axs[-1].set_xlabel("time (s)")
         fig.suptitle(r"Pretraining: $Y_\Theta(x)a_k$ versus true uncertainty")
+        fig.savefig(
+            results_directory / "pendubot_pretraining_uncertainty_fit.png",
+            dpi=300,
+            bbox_inches="tight",
+        )
 
         fig, ax = plt.subplots(1, 1, figsize=(8, 6))
-        ax.semilogy(t_pre, np.maximum(prediction_error_hist, 1e-16), label="pretraining")
-        ax.set_ylabel("squared prediction error")
+        ax.semilogy(t_pre, np.maximum(uncertainty_fitting_error, 1e-16), label="pretraining")
+        ax.set_ylabel("squared uncertainty fitting error")
         ax.set_xlabel("time (s)")
         ax.grid(True)
         ax.legend()
         fig.suptitle("Pretraining: uncertainty-model prediction loss")
+        fig.savefig(
+            results_directory / "pendubot_pretraining_prediction_loss.png",
+            dpi=300,
+            bbox_inches="tight",
+        )
 
         plt.show()
 
     return olacp, history
 
 
-def run_craclf_simulation(
-    system, online_olacp, config, use_cp, use_adaptive, plot=False, label=None
-):
+def run_craclf_simulation(system, online_olacp, config, use_cp, use_adaptive, label=None):
     """Run one main CRaCLF experiment"""
     if bool(system.use_cp) != bool(use_cp) or bool(system.use_adaptive) != bool(use_adaptive):
         raise ValueError(
@@ -213,7 +234,9 @@ def run_craclf_simulation(
     interval_duration = config["interval_duration"]
     t_full = np.arange(K * I_length, dtype=float) * dt
     t_hist = t_full.copy()
-    run_label = label or f"CP={bool(use_cp)}, adaptive={bool(use_adaptive)}"
+    run_label = label or (
+        f"{'ACP' if use_cp else 'No ACP'} + {'adaptive' if use_adaptive else 'non-adaptive'}"
+    )
     rho_divergence_threshold = config["rho_divergence_threshold"]
     if not np.isfinite(rho_divergence_threshold) or rho_divergence_threshold <= 0.0:
         raise ValueError("rho_divergence_threshold must be finite and positive")
@@ -234,18 +257,27 @@ def run_craclf_simulation(
     def schedule_index(t):
         return min(int(np.floor(max(float(t), 0.0) / interval_duration)), K - 1)
 
-    def wind_velocity(t):
+    def uncertainty_schedule(t):
         index = schedule_index(t)
-        return np.array([horizontal_wind_schedule[index], vertical_wind_schedule[index]])
+        wind_velocity = np.array([horizontal_wind_schedule[index], vertical_wind_schedule[index]])
+        return {"wind_velocity": wind_velocity}
 
     online_olacp.clear_buffers()
     if online_olacp._representation_intervals:
         raise RuntimeError("The pretrained OLACP contains an incomplete representation block")
     online_olacp.Y_Theta = system.Y_Theta
     online_olacp.representation_loss_gradient = system.representation_loss_gradient
-    system.wind_velocity_fcn = wind_velocity
+    if not use_adaptive:
+        online_olacp.a_k = np.zeros(system.adim)
+    system.uncertainty_schedule = uncertainty_schedule
     system.set_representation(online_olacp.Theta)
-    system.cp_quantile = online_olacp.compute_quantile()
+    initial_quantile = None
+    if use_cp:
+        initial_quantile = online_olacp.compute_quantile()
+        system.cp_quantile = initial_quantile
+    else:
+        online_olacp.S_cal.clear()
+        online_olacp.Q_k = None
     if np.shares_memory(system.Theta_hat, online_olacp.Theta):
         raise RuntimeError("The Pendubot and OLACP representation arrays must be independent")
 
@@ -260,14 +292,13 @@ def run_craclf_simulation(
     slack_hist = np.full(len(t_full), np.nan)
     V_hist = np.full(len(t_full), np.nan)
     a_hat_hist = np.zeros((len(t_full), system.adim))
-    a_k_hist = np.full((len(t_full), system.adim), np.nan)
+    a_k_hist = np.full_like(a_hat_hist, np.nan if use_adaptive else 0.0)
     rho_hist = np.zeros(len(t_full))
     nu_hist = np.zeros(len(t_full))
-    quantile_hist = np.zeros(len(t_full))
+    quantile_hist = np.zeros(len(t_full) if use_cp else 0)
     theta_hist = np.zeros((len(t_full),) + online_olacp.Theta.shape)
-    prediction_error_hist = np.full(len(t_full), np.nan)
     true_uncertainty_hist = np.full((len(t_full), system.xdim), np.nan)
-    fitted_uncertainty_hist = np.full((len(t_full), system.xdim), np.nan)
+    fitted_uncertainty_hist = np.full_like(true_uncertainty_hist, np.nan if use_adaptive else 0.0)
     wind_hist = np.zeros((len(t_full), 2))
 
     def record_terminal_sample(index, sample_time, state, held_u, held_u_ref, held_slack):
@@ -282,9 +313,10 @@ def run_craclf_simulation(
         a_hat_hist[index] = terminal_a_hat
         rho_hist[index] = terminal_rho
         nu_hist[index] = system.nu_clf(terminal_rho)
-        quantile_hist[index] = system.cp_quantile
+        if use_cp:
+            quantile_hist[index] = system.cp_quantile
         theta_hist[index] = system.Theta_hat
-        wind_hist[index] = wind_velocity(sample_time)
+        wind_hist[index] = uncertainty_schedule(sample_time)["wind_velocity"]
         if np.all(np.isfinite(terminal_x)) and np.all(np.isfinite(terminal_a_hat)):
             V_hist[index] = float(system.clf(terminal_x, terminal_a_hat))
         return terminal_x, terminal_a_hat, terminal_rho
@@ -305,9 +337,10 @@ def run_craclf_simulation(
         a_hat_hist[sample_index] = a_hat
         rho_hist[sample_index] = rho
         nu_hist[sample_index] = system.nu_clf(rho)
-        quantile_hist[sample_index] = system.cp_quantile
+        if use_cp:
+            quantile_hist[sample_index] = system.cp_quantile
         theta_hist[sample_index] = system.Theta_hat
-        wind_hist[sample_index] = wind_velocity(t)
+        wind_hist[sample_index] = uncertainty_schedule(t)["wind_velocity"]
         V_hist[sample_index] = float(system.clf(x, a_hat))
 
         u_ref = np.zeros(system.udim)
@@ -316,7 +349,9 @@ def run_craclf_simulation(
         u_hist[sample_index] = float(u.item())
         slack_hist[sample_index] = float(slack)
         xdot = system.dynamics(x, u, t)
-        online_olacp.add_data_to_buffers(x, system.dynamics_nominal(x, u), xdot=xdot)
+        xdot_nom = system.dynamics_nominal(x, u)
+        online_olacp.add_data_to_buffers(x, xdot_nom, xdot=xdot)
+        true_uncertainty_hist[sample_index] = xdot - xdot_nom
 
         if sample_index < len(t_full) - 1:
             solution = solve_ivp(
@@ -375,29 +410,37 @@ def run_craclf_simulation(
 
         if (sample_index + 1) % I_length == 0:
             online_olacp.estimate_uncertainty(dt)
-            score = float(online_olacp.compute_score(system.a_ub, system.a_lb))
-            interval_true = np.asarray(online_olacp._w_buffer, dtype=float)
-            interval_fitted = np.asarray([Y_t @ online_olacp.a_k for Y_t in online_olacp._Y_buffer])
-            interval_error = np.sum((interval_fitted - interval_true) ** 2, axis=1)
-            miscoverage = online_olacp.update_delta(score)
-            online_olacp.append_score(score)
-            representation_update = online_olacp.update_representation()
+            if use_adaptive:
+                online_olacp.fit_parameter(system.a_ub, system.a_lb)
+            if use_cp:
+                score = online_olacp.compute_score(online_olacp.a_k if use_adaptive else None)
+                miscoverage = online_olacp.update_delta(score)
+                online_olacp.append_score(score)
+                score_hist.append(score)
+                delta_hist.append(online_olacp.delta)
+                miscoverage_hist.append(miscoverage)
+                system.cp_quantile = online_olacp.compute_quantile()
             interval_start = sample_index - I_length + 1
             interval_slice = slice(interval_start, sample_index + 1)
-            a_k_hist[interval_slice] = online_olacp.a_k
-            prediction_error_hist[interval_slice] = interval_error
-            true_uncertainty_hist[interval_slice] = interval_true
-            fitted_uncertainty_hist[interval_slice] = interval_fitted
+            if use_adaptive:
+                interval_fitted = np.asarray(
+                    [Y_t @ online_olacp.a_k for Y_t in online_olacp._Y_buffer]
+                )
+                a_k_hist[interval_slice] = online_olacp.a_k
+                fitted_uncertainty_hist[interval_slice] = interval_fitted
+
+            representation_update = online_olacp.update_representation() if use_adaptive else None
             interval_times.append(t)
-            score_hist.append(score)
-            delta_hist.append(online_olacp.delta)
-            miscoverage_hist.append(miscoverage)
 
             if representation_update is not None:
                 system.set_representation(representation_update["Theta"])
 
-            system.cp_quantile = online_olacp.compute_quantile()
             online_olacp.clear_buffers()
+
+    if status != "completed" and np.all(np.isfinite(x_hist[last_sample_index])):
+        true_uncertainty_hist[last_sample_index] = system.true_uncertainty(
+            x_hist[last_sample_index], t_hist[last_sample_index]
+        )
 
     used_slice = slice(0, last_sample_index + 1)
     t = t_hist[used_slice]
@@ -412,9 +455,9 @@ def run_craclf_simulation(
     nu_hist = nu_hist[used_slice]
     quantile_hist = quantile_hist[used_slice]
     theta_hist = theta_hist[used_slice]
-    prediction_error_hist = prediction_error_hist[used_slice]
     true_uncertainty_hist = true_uncertainty_hist[used_slice]
     fitted_uncertainty_hist = fitted_uncertainty_hist[used_slice]
+    uncertainty_fitting_error = np.sum((fitted_uncertainty_hist - true_uncertainty_hist)**2, axis=1)
     wind_hist = wind_hist[used_slice]
 
     state_norm = np.linalg.norm(x_hist, axis=1)
@@ -438,6 +481,7 @@ def run_craclf_simulation(
         "label": run_label,
         "use_cp": bool(use_cp),
         "use_adaptive": bool(use_adaptive),
+        "initial_quantile": initial_quantile,
         "initial_state": initial_state,
         "t": t,
         "x_hist": x_hist,
@@ -451,7 +495,7 @@ def run_craclf_simulation(
         "nu_hist": nu_hist,
         "quantile_hist": quantile_hist,
         "theta_hist": theta_hist,
-        "prediction_error_hist": prediction_error_hist,
+        "uncertainty_fitting_error": uncertainty_fitting_error,
         "true_uncertainty_hist": true_uncertainty_hist,
         "fitted_uncertainty_hist": fitted_uncertainty_hist,
         "wind_hist": wind_hist,
@@ -483,245 +527,38 @@ def run_craclf_simulation(
         f"max|u|={metrics['max_control']:.2f}, max_slack={metrics['max_slack']:.3e}"
     )
 
-    if plot:
-        plot_craclf_results({run_label: result})
     return result
 
 
-def plot_craclf_results(results, file_format="png"):
-    """Compare results and plot the longest recorded wind history.
-
-    Save figures in this example's results folder as PNG (default) or PDF.
-    """
-    if file_format not in ("png", "pdf"):
-        raise ValueError('file_format must be "png" or "pdf"')
-    items = (
-        list(results.items())
-        if isinstance(results, dict)
-        else [(result["label"], result) for result in results]
-    )
-    if not items:
-        raise ValueError("At least one CRaCLF result is required")
-
-    reference = max((result for _, result in items), key=lambda result: len(result["t"]))
-    for label, result in items:
-        if result is reference:
-            continue
-        if not np.array_equal(result["initial_state"], reference["initial_state"]):
-            raise RuntimeError(f"{label}: comparison initial state does not match")
-        for schedule_name in ("horizontal_wind_schedule", "vertical_wind_schedule"):
-            if not np.array_equal(result[schedule_name], reference[schedule_name]):
-                raise RuntimeError(f"{label}: comparison {schedule_name} does not match")
-
-    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
-    color_map = {label: colors[index % len(colors)] for index, (label, _) in enumerate(items)}
-    maximum_time = max(float(result["t"][-1]) for _, result in items)
-    figures = []
-
-    state_labels = (
-        r"$q_1$ (deg)",
-        r"$q_2$ (deg)",
-        r"$\dot q_1$ (deg/s)",
-        r"$\dot q_2$ (deg/s)",
-    )
-    fig, axs = plt.subplots(4, 1, sharex=True, figsize=(8, 7))
-    figures.append(fig)
-    for state_index, ax in enumerate(axs):
-        for label, result in items:
-            ax.plot(
-                result["t"],
-                np.rad2deg(result["x_hist"][:, state_index]),
-                color=color_map[label],
-                label=label,
-            )
-            if result["status"] != "completed":
-                ax.plot(
-                    result["t"][-1],
-                    np.rad2deg(result["x_hist"][-1, state_index]),
-                    "x",
-                    color=color_map[label],
-                    markersize=9,
-                )
-        ax.set_ylabel(state_labels[state_index])
-        ax.set_xlim(0.0, maximum_time)
-        ax.grid(True)
-    axs[0].legend()
-    axs[-1].set_xlabel("time (s)")
-    fig.suptitle("Pendubot state comparison")
-    fig.set_label("pendubot_states")
-
-    fig, axs = plt.subplots(2, 1, sharex=True, figsize=(8, 7))
-    figures.append(fig)
-    for label, result in items:
-        color = color_map[label]
-        axs[0].plot(result["t"], result["u_hist"], color=color, label=label)
-        axs[1].semilogy(
-            result["t"],
-            np.maximum(result["slack_hist"], 1e-12),
-            color=color,
-            label=label,
-        )
-    axs[0].set_ylabel("torque (N m)")
-    axs[1].set_ylabel("QP slack")
-    axs[1].set_xlabel("time (s)")
-    for ax in axs:
-        ax.set_xlim(0.0, maximum_time)
-        ax.grid(True)
-        ax.legend()
-    fig.suptitle("Pendubot control and QP slack comparison")
-    fig.set_label("pendubot_control_slack")
-
-    for label, result in items:
-        color = color_map[label]
-        result_end_time = float(result["t"][-1])
-        setting_name = "".join(c if c.isalnum() else " " for c in label.lower())
-        setting_name = "_".join(setting_name.split())
-        fig, axs = plt.subplots(Pendubot.adim + 2, 1, sharex=True, figsize=(8, 11))
-        figures.append(fig)
-        for parameter_index, ax in enumerate(axs[: Pendubot.adim]):
-            ax.plot(
-                result["t"],
-                result["a_hat_hist"][:, parameter_index],
-                color=color,
-                label=r"$\hat a$",
-            )
-            ax.plot(
-                result["t"],
-                result["a_k_hist"][:, parameter_index],
-                "--",
-                color=color,
-                label=r"$a_k$",
-            )
-            ax.set_ylabel(f"a{parameter_index + 1}")
-            ax.set_xlim(0.0, result_end_time)
-            ax.grid(True)
-        axs[-2].plot(result["t"], result["rho_hist"], color=color, label=r"$\rho$")
-        axs[-1].plot(result["t"], result["nu_hist"], color=color, label=r"$\nu(\rho)$")
-        axs[-2].set_ylabel(r"$\rho$")
-        axs[-1].set_ylabel(r"$\nu$")
-        for ax in axs[-2:]:
-            ax.set_xlim(0.0, result_end_time)
-            ax.grid(True)
-            ax.legend()
-        axs[0].legend()
-        axs[-1].set_xlabel("time (s)")
-        fig.suptitle(f"{label}: CRaCLF adaptation and OLACP identification")
-        fig.set_label(f"pendubot_adaptation_{setting_name}")
-
-    for label, result in items:
-        color = color_map[label]
-        result_end_time = float(result["t"][-1])
-        setting_name = "".join(c if c.isalnum() else " " for c in label.lower())
-        setting_name = "_".join(setting_name.split())
-        fig, axs = plt.subplots(3, 1, sharex=True, figsize=(8, 7))
-        figures.append(fig)
-        axs[0].step(
-            result["interval_times"],
-            result["score_hist"],
-            where="post",
-            color=color,
-            label=r"$s_k$",
-        )
-        axs[0].step(
-            result["t"],
-            result["quantile_hist"],
-            where="post",
-            color=color,
-            linestyle=":",
-            label=r"$Q_k$",
-        )
-        axs[1].step(
-            result["interval_times"],
-            result["delta_hist"],
-            where="post",
-            color=color,
-            label=r"$\delta_k$",
-        )
-        axs[2].step(
-            result["interval_times"],
-            result["miscoverage_hist"],
-            where="post",
-            color=color,
-            label="miscoverage",
-        )
-        axs[0].set_ylabel("score")
-        axs[1].set_ylabel(r"$\delta_k$")
-        axs[2].set_ylabel("miscoverage")
-        axs[2].set_xlabel("time (s)")
-        for ax in axs:
-            ax.set_xlim(0.0, result_end_time)
-            ax.grid(True)
-            ax.legend()
-        fig.suptitle(f"{label}: Algorithm 1")
-        fig.set_label(f"pendubot_olacp_{setting_name}")
-
-    fig, ax = plt.subplots(figsize=(8, 4))
-    figures.append(fig)
-    for component, wind_label in enumerate((r"$v_{w,x}$", r"$v_{w,z}$")):
-        ax.step(reference["t"], reference["wind_hist"][:, component], where="post", label=wind_label)
-    ax.set_xlim(0.0, maximum_time)
-    ax.set_ylabel("wind velocity (m/s)")
-    ax.set_xlabel("time (s)")
-    ax.grid(True)
-    ax.legend()
-    fig.suptitle("Pendubot recorded wind history")
-    fig.set_label("pendubot_wind")
-
-    components = ((2, r"$w_3$"), (3, r"$w_4$"))
-    fig, axs = plt.subplots(2, 1, sharex=True, figsize=(8, 7))
-    figures.append(fig)
-    for ax, (component, component_label) in zip(axs, components):
-        for label, result in items:
-            ax.plot(
-                result["t"],
-                result["true_uncertainty_hist"][:, component],
-                color=color_map[label],
-                label=f"true: {label}",
-            )
-            ax.plot(
-                result["t"],
-                result["fitted_uncertainty_hist"][:, component],
-                "--",
-                color=color_map[label],
-                label=rf"$Y_{{\Theta_j}}(x)a_k$: {label}",
-            )
-        ax.set_xlim(0.0, maximum_time)
-        ax.set_ylabel(component_label)
-        ax.grid(True)
-        ax.legend(fontsize="small")
-    axs[-1].set_xlabel("time (s)")
-    fig.suptitle(r"Pendubot: $Y_{\Theta_j}(x)a_k$ versus true uncertainty")
-    fig.set_label("pendubot_uncertainty_fit")
-
-    plt.tight_layout()
-    results_directory = Path(__file__).resolve().parent / "results"
-    results_directory.mkdir(exist_ok=True)
-    for figure in figures:
-        filename = results_directory / f"{figure.get_label()}.{file_format}"
-        figure.savefig(filename, format=file_format, dpi=300, bbox_inches="tight")
-    print(f"Saved {len(figures)} {file_format.upper()} figures to {results_directory}")
-    plt.show()
-    
-    return figures
-
-
-def main(plot=False):
-    """Run the three controller settings and save results, optionally displaying plots."""
-    K_pre = 45
+def main():
+    """Run pretraining, save its plots, and simulate the controller settings."""
+    K_pre = 40
     N_cal = 30
-    K = 6.0
-    B = 5
+    K = 6
+    B = 4
     dt = 0.01
     interval_duration = 2.0
+    if not np.isfinite(dt) or dt <= 0.0:
+        raise ValueError("dt must be finite and positive")
+    if not np.isfinite(interval_duration) or interval_duration <= 0.0:
+        raise ValueError("interval_duration must be finite and positive")
     I_length = int(round(interval_duration / dt))
-    if K_pre < N_cal:
-        raise ValueError("K_pre must be at least as large as N_cal")
-    if K_pre % B != 0:
-        raise ValueError("K_pre must be an integer multiple of B")
-    if I_length < 10 or not np.isclose(I_length * dt, interval_duration):
+
+    if not np.isclose(I_length * dt, interval_duration):
         raise ValueError("interval_duration must be an integer multiple of dt")
-    if interval_duration < 2.0:
-        raise ValueError("interval_duration must be at least 2.0 seconds")
+    if I_length < 10:
+        raise ValueError("I_length must be at least 10")
+    if K < 1 or B < 1:
+        raise ValueError("K and B must be at least 1")
+    if N_cal < 30:
+        raise ValueError("N_cal must be at least 30")
+    if K_pre < 1 or K_pre % B != 0:
+        raise ValueError("K_pre must be a positive integer multiple of B")
+
+    acp_lr = 0.01
+    delta_target = 0.1
+    delta_init = 0.1
+    theta_seed = 11
 
     m1 = 1.0
     m2 = 2.0
@@ -732,7 +569,7 @@ def main(plot=False):
     
     theta_lb = -10.0 * np.ones(Pendubot.theta_shape)
     theta_ub = 10.0 * np.ones(Pendubot.theta_shape)
-    theta_rng = np.random.default_rng(11)
+    theta_rng = np.random.default_rng(theta_seed)
     theta_init = theta_rng.uniform(theta_lb, theta_ub)
 
     a_lb = -1.5 * np.ones(Pendubot.adim)
@@ -752,6 +589,9 @@ def main(plot=False):
         "dt": dt,
         "interval_duration": interval_duration,
         "I_length": I_length,
+        "acp_lr": acp_lr,
+        "delta_target": delta_target,
+        "delta_init": delta_init,
         "pretrain_excitation_amplitude": 6.0,
         "pretrain_excitation_frequency": 0.1,
         "pretrain_state_norm_max": 5.0,
@@ -759,7 +599,7 @@ def main(plot=False):
         "x_norm_divergence_threshold": 5.0,
         "rho_divergence_threshold": 1e6,
     }
-    base_pendubot_params = {
+    base_params = {
         "m1": m1,
         "m2": m2,
         "L1": L1,
@@ -791,29 +631,29 @@ def main(plot=False):
         "dt": dt,
     }
 
-    pretrain_params = dict(base_pendubot_params)
-    pretrain_params.update({"use_cp": False, "use_adaptive": False})
+    pretrain_params = dict(base_params, use_cp=False, use_adaptive=False)
     pretrain_system = Pendubot(pretrain_params)
-    def representation_rate(update_index):
+
+    def representation_lr(update_index):
         return 1e-2 / np.sqrt(update_index)
 
     olacp = OLACP(
         [],
         N_cal=N_cal,
-        acp_lr=0.02,
-        delta_target=0.1,
-        delta_init=0.1,
+        acp_lr=acp_lr,
+        delta_target=delta_target,
+        delta_init=delta_init,
         buffer_maxlen=I_length,
         Theta_init=theta_init,
         representation_period=B,
-        representation_lr=representation_rate,
+        representation_lr=representation_lr,
         Theta_lb=theta_lb,
         Theta_ub=theta_ub,
         Y_Theta=pretrain_system.Y_Theta,
         representation_loss_gradient=pretrain_system.representation_loss_gradient,
     )
     pretrained_olacp, pretraining_history = run_pretraining(
-        pretrain_system, olacp, config, plot=plot
+        pretrain_system, olacp, config, plot=True
     )
     pretrained_theta = pretrained_olacp.Theta.copy()
     pretrained_a_k = pretrained_olacp.a_k.copy()
@@ -822,29 +662,30 @@ def main(plot=False):
     pretrained_interval_index = int(pretrained_olacp.interval_index)
     pretrained_update_index = int(pretrained_olacp.representation_update_index)
 
+    pretrained_total_scores = pretraining_history["total_uncertainty_score_hist"][-N_cal:]
     settings = (
-        ("CP + adaptive", True, True),
-        ("No CP + adaptive", False, True),
-        ("No CP + nonadaptive", False, False),
+        ("ACP + adaptive", True, True),
+        ("No ACP + adaptive", False, True),
+        ("ACP + non-adaptive", True, False),
+        ("No ACP + non-adaptive", False, False),
     )
     results = {}
     for label, use_cp, use_adaptive in settings:
-        run_params = dict(base_pendubot_params)
-        run_params["Theta_init"] = pretrained_theta.copy()
-        run_params["use_cp"] = use_cp
-        run_params["use_adaptive"] = use_adaptive
+        run_params = dict(
+            base_params,
+            Theta_init=pretrained_theta.copy(),
+            use_cp=use_cp,
+            use_adaptive=use_adaptive,
+        )
         run_system = Pendubot(run_params)
         run_olacp = copy.deepcopy(pretrained_olacp)
         if np.shares_memory(run_olacp.Theta, pretrained_olacp.Theta):
             raise RuntimeError(f"{label}: online and pretrained OLACP objects share Theta memory")
+        if use_cp and not use_adaptive:
+            run_olacp.S_cal.clear()
+            run_olacp.S_cal.extend(pretrained_total_scores)
         results[label] = run_craclf_simulation(
-            run_system,
-            run_olacp,
-            config,
-            use_cp,
-            use_adaptive,
-            plot=False,
-            label=label,
+            run_system, run_olacp, config, use_cp, use_adaptive, label=label
         )
 
     if not np.array_equal(pretrained_olacp.Theta, pretrained_theta):
@@ -860,15 +701,14 @@ def main(plot=False):
     if pretrained_olacp.representation_update_index != pretrained_update_index:
         raise RuntimeError("A main simulation mutated the pretrained representation-update index")
 
-    timestamp = datetime.now().strftime("%Y_%m%d_%H%M%S_%f")
     results_directory = Path(__file__).resolve().parent / "results"
     results_directory.mkdir(exist_ok=True)
-    results_filename = results_directory / f"sim_pendubot_craclf_results_{timestamp}.pkl"
-    with results_filename.open("xb") as stream:
+    results_filename = results_directory / "sim_pendubot_craclf_results.pkl"
+    with results_filename.open("wb") as stream:
         pickle.dump(
             {
                 "config": config,
-                "base_params": base_pendubot_params,
+                "base_params": base_params,
                 "pretraining_history": pretraining_history,
                 "results": results,
             },
@@ -877,24 +717,21 @@ def main(plot=False):
         )
     print(f"Saved results to {results_filename}")
 
-    cp_adaptive_result = results["CP + adaptive"]
-    cp_adaptive_metrics = cp_adaptive_result["metrics"]
-    nonadaptive_result = results["No CP + nonadaptive"]
+    acp_adaptive_result = results["ACP + adaptive"]
+    acp_adaptive_metrics = acp_adaptive_result["metrics"]
+    nonadaptive_result = results["No ACP + non-adaptive"]
     nonadaptive_metrics = nonadaptive_result["metrics"]
-    if cp_adaptive_result["status"] != "completed" or cp_adaptive_metrics["tail_rms"] >= 0.05:
-        warnings.warn("The CP + adaptive run did not stabilize")
+    if acp_adaptive_result["status"] != "completed" or acp_adaptive_metrics["tail_rms"] >= 0.05:
+        warnings.warn("The ACP + adaptive run did not stabilize")
     # Keep the slack warning invariant to the CLF normalization.
-    if cp_adaptive_metrics["max_slack"] / clf_scale >= 20.0:
-        warnings.warn("The CP + adaptive QP slack / clf_scale exceeded 20")
+    if acp_adaptive_metrics["max_slack"] / clf_scale >= 20.0:
+        warnings.warn("The ACP + adaptive QP slack / clf_scale exceeded 20")
     nonadaptive_failed = (
         nonadaptive_result["status"] != "completed" or nonadaptive_metrics["tail_rms"] > 0.25
     )
-    separated = nonadaptive_metrics["tail_rms"] > 5.0 * cp_adaptive_metrics["tail_rms"]
+    separated = nonadaptive_metrics["tail_rms"] > 5.0 * acp_adaptive_metrics["tail_rms"]
     if not nonadaptive_failed or not separated:
-        warnings.warn("The no-CP nonadaptive run did not fail clearly")
-
-    if plot:
-        plot_craclf_results(results)
+        warnings.warn("The No ACP + non-adaptive run did not fail clearly")
 
     return pretraining_history, results
 
