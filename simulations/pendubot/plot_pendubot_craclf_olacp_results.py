@@ -63,11 +63,11 @@ def plot_craclf_results(
         x = result["x_hist"]
         series = (*np.rad2deg(x).T, np.linalg.norm(x, axis=1))
         if result["use_cp"] and result["use_adaptive"]:
-            style = dict(linestyle="-", linewidth=1.6, alpha=1.0, zorder=3)
+            style = dict(linewidth=1.6, alpha=1.0, zorder=3)
         else:
-            style = dict(linestyle="--", linewidth=1.0, alpha=0.3, zorder=2)
+            style = dict(linewidth=1.0, alpha=0.3, zorder=2)
         for ax, values in zip(comparison_axes, series):
-            ax.plot(result["t"], values, color=color_map[label], label=label, **style)
+            ax.plot(result["t"], values, "-", color=color_map[label], label=label, **style)
             if result["status"] != "completed":
                 ax.plot(result["t"][-1], values[-1], "x", color=color_map[label], markersize=9)
 
@@ -217,6 +217,73 @@ def plot_craclf_results(
     return figures
 
 
+def write_trial_summary(trials, config, results_directory, filename_prefix="pendubot"):
+    """Print and save the per-controller means of the paired trial statistics."""
+    def state_columns(norms, start=0):
+        windows = [x[start:] for x in norms if len(x) > start]
+        if not windows:
+            return "-", "-"
+        rms = np.mean([np.sqrt(np.mean(x**2)) for x in windows])
+        peak = np.mean([np.max(x) for x in windows])
+        return f"{rms:.4f}", f"{peak:.4f}"
+
+    paired_runs = [trial["results"] for trial in trials]
+    completed_pairs = [
+        runs for runs in paired_runs if all(run["status"] == "completed" for run in runs.values())
+    ]
+    comparison = completed_pairs or paired_runs
+    if completed_pairs:
+        scope = f"RMS and peaks use {len(comparison)}/{len(trials)} trials completed by all."
+    else:
+        scope = "RMS and peaks use the shared time grid through the first stop in each trial."
+    # Use only grid samples shared by all methods, even when a terminal event is off the grid.
+    sample_counts = [
+        int(np.floor(min(run["t"][-1] for run in runs.values()) / config["dt"] + 1e-8)) + 1
+        for runs in comparison
+    ]
+    start = config["I_length"]
+    row = "{:<22} {:>8} {:>9} {:>12} {:>12} {:>10} {:>8} {:>10} {:>9} {:>9}".format
+    lines = [
+        row(
+            "", "Mean RMS", "Mean peak", "Mean RMS", "Mean peak", "Empirical", "",
+            "Mean peak", "Mean peak", "Mean peak",
+        ),
+        row(
+            "Controller", "||x||_2", "||x||_2", "||x||_2 k>=2", "||x||_2 k>=2",
+            "coverage", "Diverged", "|u| (N m)", "slack", "ACP Q_k",
+        ),
+    ]
+    lines.append("-" * len(lines[0]))
+    for label in paired_runs[0]:
+        runs = [pair[label] for pair in paired_runs]
+        diverged = sum(run["status"] == "diverged" for run in runs)
+        samples = [(pair[label], n) for pair, n in zip(comparison, sample_counts)]
+        norms = [np.linalg.norm(run["x_hist"][:n], axis=1) for run, n in samples]
+        control = np.mean([np.max(np.abs(run["u_hist"][:n])) for run, n in samples])
+        slack = np.mean([np.max(run["slack_hist"][:n]) for run, n in samples])
+        coverage, quantile = "-", "-"
+        if runs[0]["use_cp"]:
+            misses = [run["miscoverage_hist"] for run in runs]
+            full = [errors for errors in misses if len(errors) == config["K"]]
+            if full:
+                coverage = f"{1 - np.mean(full):.2%}"
+            peak_q = np.mean([np.max(run["quantile_hist"][:n]) for run, n in samples])
+            quantile = f"{peak_q:.4f}"
+        lines.append(row(
+            label, *state_columns(norms), *state_columns(norms, start), coverage,
+            f"{diverged}/{len(trials)}", f"{control:.4f}", f"{slack:.4f}", quantile,
+        ))
+    lines.extend((
+        "", scope,
+        f"The k>=2 columns start at interval 2 (t = {start * config['dt']:g} s).",
+        f"Coverage uses runs with all {config['K']} scored intervals.",
+    ))
+    summary = "\n".join(lines) + "\n"
+    print(summary, end="")
+    path = Path(results_directory) / f"{filename_prefix}_summary.txt"
+    path.write_text(summary, encoding="utf-8")
+
+
 def plot_craclf_trials(
     trials, config, results_directory, *, trial_number=TRIAL_NUMBER, filename_prefix="pendubot"
 ):
@@ -225,20 +292,8 @@ def plot_craclf_trials(
         raise ValueError(f"trial_number must be an integer from 1 to {len(trials)}")
     results_directory = Path(results_directory)
     results_directory.mkdir(parents=True, exist_ok=True)
+    write_trial_summary(trials, config, results_directory, filename_prefix)
     paired_runs = [trial["results"] for trial in trials]
-    completed_pairs = [
-        runs for runs in paired_runs if all(run["status"] == "completed" for run in runs.values())
-    ]
-    comparison = completed_pairs or paired_runs
-    if completed_pairs:
-        print(f"State errors on {len(comparison)}/{len(trials)} shared completed trials")
-    else:
-        print("State errors through the first stop in each paired trial")
-    # Use only grid samples shared by all methods, even when a terminal event is off the grid.
-    sample_counts = [
-        int(np.floor(min(run["t"][-1] for run in runs.values()) / config["dt"] + 1e-8)) + 1
-        for runs in comparison
-    ]
 
     intervals = np.arange(1, config["K"] + 1)
     acp_labels = [label for label, run in paired_runs[0].items() if run["use_cp"]]
@@ -251,19 +306,8 @@ def plot_craclf_trials(
     correction = (zeta + config["delta_init"]) / (zeta * intervals)
     lower_bound = np.maximum(0.0, target - correction)
     colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
-    print(f"{'Controller':<24}{'Completed':>11}{'Mean time (s)':>15}"
-          f"{'RMS norm':>12}{'Peak norm':>12}{'Coverage':>11}{'Median Q':>11}")
     for index, label in enumerate(paired_runs[0]):
         runs = [trial[label] for trial in paired_runs]
-        completed = sum(run["status"] == "completed" for run in runs)
-        mean_time = np.mean([run["t"][-1] for run in runs])
-        state_norms = [
-            np.linalg.norm(pair[label]["x_hist"][:count], axis=1)
-            for pair, count in zip(comparison, sample_counts)
-        ]
-        rms_norm = np.mean([np.sqrt(np.mean(norms**2)) for norms in state_norms])
-        peak_norm = np.mean([np.max(norms) for norms in state_norms])
-        coverage_text, quantile_text = "-", "-"
         if runs[0]["use_cp"]:
             coverage_ax = coverage_axes[label]
             color = colors[index % len(colors)]
@@ -272,7 +316,6 @@ def plot_craclf_trials(
             coverage_ax.plot(intervals, lower_bound, "k:", label="Theoretical lower bound")
             coverage_sum = np.zeros(len(intervals))
             trial_counts = np.zeros_like(intervals)
-            quantiles = []
             trial_label = "Individual trials"
             for run in runs:
                 misses = run["miscoverage_hist"]
@@ -288,7 +331,6 @@ def plot_craclf_trials(
                 trial_label = None
                 coverage_sum[:count] += trial_coverage
                 trial_counts[:count] += 1
-                quantiles.append(run["quantile_hist"][::config["I_length"]][:count])
 
             observed = trial_counts > 0
             if observed.any():
@@ -298,18 +340,12 @@ def plot_craclf_trials(
                     mean_intervals, mean_coverage, where="post", color=color, linewidth=2,
                     marker="." if len(mean_intervals) == 1 else None, label="Mean across trials",
                 )
-                coverage_text = f"{mean_coverage[-1]:.1%}"
-                quantile_text = f"{np.nanmedian(np.concatenate(quantiles)):.3g}"
             else:
                 coverage_ax.text(
                     0.5, 0.35, "No scored intervals in any trial", ha="center", va="center",
                     transform=coverage_ax.transAxes,
                 )
             coverage_ax.legend(loc="lower right")
-
-        completion_text = f"{completed}/{len(trials)}"
-        print(f"{label:<24}{completion_text:>11}{mean_time:15.2f}"
-              f"{rms_norm:12.4f}{peak_norm:12.4f}{coverage_text:>11}{quantile_text:>11}")
 
     fig.supxlabel("Interval")
     fig.supylabel("Cumulative empirical coverage")

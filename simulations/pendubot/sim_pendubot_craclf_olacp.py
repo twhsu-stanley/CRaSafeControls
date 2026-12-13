@@ -4,9 +4,14 @@ import copy
 import os
 import pickle
 import sys
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from functools import partial
 from pathlib import Path
+
+# Set thread limits before Matplotlib imports NumPy. Trials already run in separate processes.
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["OMP_NUM_THREADS"] = "1"
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -176,7 +181,7 @@ def run_pretraining(system, olacp, config, wind_schedule, plot_directory=None):
         f"score_first={score_hist[0]:.3e}, score_last={score_hist[-1]:.3e}, "
         f"theta_change={theta_change:.3e}, "
         f"max_state_norm={np.max(np.linalg.norm(x_hist, axis=1)):.3e}, "
-        f"max|u|={np.max(np.abs(u_hist)):.3e}"
+        f"max|u|={np.max(np.abs(u_hist)):.3e}", flush=True,
     )
 
     if plot_directory is not None:
@@ -491,7 +496,7 @@ def run_craclf_simulation(system, online_olacp, config, wind_schedule, label):
         "max_slack": float(np.nanmax(slack_hist)),
         "max_a_hat_dot": max_a_hat_dot,
     }
-    result = {
+    return {
         "label": label,
         "use_cp": bool(use_cp),
         "use_adaptive": bool(use_adaptive),
@@ -528,24 +533,8 @@ def run_craclf_simulation(system, online_olacp, config, wind_schedule, label):
         "final_theta": online_olacp.Theta.copy(),
     }
 
-    failure_summary = ""
-    if failure_reason is not None:
-        failure_summary = (
-            f", failure_reason={failure_reason}, failure_time={failure_time:.6f}, "
-            f"failure_rho={failure_rho:.3e}"
-        )
-    print(
-        f"{label}: status={status}{failure_summary}, t_final={t[-1]:.3f}, "
-        f"final_norm={metrics['final_norm']:.3e}, tail_rms={metrics['tail_rms']:.3e}, "
-        f"max_norm={metrics['max_norm']:.3e}, "
-        f"max|u|={metrics['max_control']:.2f}, max_slack={metrics['max_slack']:.3e}"
-    )
-
-    return result
-
 
 def run_trial(seed, *, config, base_params, pretrained_olacp, total_scores):
-    print(f"Trial seed {seed}", flush=True)
     uncertainty = generate_uncertainty(seed, config["K"])
     trial_params = dict(
         base_params,
@@ -570,6 +559,26 @@ def run_trial(seed, *, config, base_params, pretrained_olacp, total_scores):
             system, run_olacp, config, uncertainty["wind_schedule"], label
         )
     return {"uncertainty": uncertainty, "results": results}
+
+
+def print_trial_diagnostics(trial, number, total):
+    lines = [f"\nTrial {number}/{total} (seed {trial['uncertainty']['seed']})"]
+    for label, result in trial["results"].items():
+        metrics = result["metrics"]
+        failure = ""
+        if result["failure_reason"] is not None:
+            failure = (
+                f", failure_reason={result['failure_reason']}, "
+                f"failure_time={result['failure_time']:.6f}, "
+                f"failure_rho={result['failure_rho']:.3e}"
+            )
+        lines.append(
+            f"  {label}: status={result['status']}{failure}, t_final={result['t'][-1]:.3f}, "
+            f"final_norm={metrics['final_norm']:.3e}, tail_rms={metrics['tail_rms']:.3e}, "
+            f"max_norm={metrics['max_norm']:.3e}, "
+            f"max|u|={metrics['max_control']:.2f}, max_slack={metrics['max_slack']:.3e}"
+        )
+    print("\n".join(lines), flush=True)
 
 
 def main(num_trials=30, *, results_directory=RESULTS_DIRECTORY, workers=1):
@@ -702,9 +711,11 @@ def main(num_trials=30, *, results_directory=RESULTS_DIRECTORY, workers=1):
         representation_loss_gradient=pretrain_system.representation_loss_gradient,
     )
     results_directory = Path(results_directory)
-    pretrained_olacp, pretraining_history = run_pretraining(
-        pretrain_system, olacp, config, pretraining_uncertainty["wind_schedule"], results_directory
-    )
+    with plt.ioff():
+        pretrained_olacp, pretraining_history = run_pretraining(
+            pretrain_system, olacp, config, pretraining_uncertainty["wind_schedule"],
+            results_directory,
+        )
     pretraining_history["uncertainty"] = pretraining_uncertainty
 
     # Each controller binds its callbacks to its own plant before the rollout.
@@ -717,11 +728,18 @@ def main(num_trials=30, *, results_directory=RESULTS_DIRECTORY, workers=1):
         pretrained_olacp=pretrained_olacp,
         total_scores=pretraining_history["total_uncertainty_score_hist"][-N_cal:],
     )
+    trials = [None] * num_trials
     if workers > 1:
         with ProcessPoolExecutor(max_workers=min(workers, num_trials)) as pool:
-            trials = list(pool.map(run, trial_seeds))
+            futures = {pool.submit(run, seed): i for i, seed in enumerate(trial_seeds)}
+            for future in as_completed(futures):
+                i = futures[future]
+                trials[i] = future.result()
+                print_trial_diagnostics(trials[i], i + 1, num_trials)
     else:
-        trials = list(map(run, trial_seeds))
+        for i, seed in enumerate(trial_seeds):
+            trials[i] = run(seed)
+            print_trial_diagnostics(trials[i], i + 1, num_trials)
 
     results_filename = results_directory / "sim_pendubot_craclf_trials.pkl"
     with results_filename.open("wb") as stream:
