@@ -9,12 +9,24 @@ from matplotlib.ticker import MaxNLocator
 
 RESULTS_DIRECTORY = Path(__file__).resolve().parent / "results"
 RESULTS_FILENAME = "sim_pendubot_craclf_trials.pkl"
-TRIAL_NUMBER = 1  # One-based trial number for the single-trial comparison.
+TRIAL_NUMBER = 30  # One-based trial number for the single-trial comparison.
+SHOW_FIGURES = False  # Set to False to save all figures without opening plot windows.
+
+
+def comparison_style(run):
+    """Use the same controller colors and line weights across comparisons."""
+    if run["use_cp"] and run["use_adaptive"]:
+        return dict(color="tab:blue", linewidth=0.8, alpha=1.0, zorder=3)
+    if run["use_adaptive"]:
+        color = "tab:orange"
+    else:
+        color = "tab:green" if run["use_cp"] else "gray"
+    return dict(color=color, linewidth=0.8, alpha=0.3, zorder=2)
 
 
 def plot_craclf_results(
     results, file_format="png", *, config=None, results_directory=RESULTS_DIRECTORY,
-    seed=None, filename_prefix="pendubot",
+    trial_number=None, seed=None, filename_prefix="pendubot",
 ):
     """Compare results and plot the longest recorded wind history.
 
@@ -40,14 +52,15 @@ def plot_craclf_results(
             if not np.array_equal(result[schedule_name], reference[schedule_name]):
                 raise RuntimeError(f"{label}: comparison {schedule_name} does not match")
 
-    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
-    color_map = {label: colors[index % len(colors)] for index, (label, _) in enumerate(items)}
+    styles = {label: comparison_style(run) for label, run in items}
     maximum_time = max(float(result["t"][-1]) for _, result in items)
     figures = []
     setting_columns = min(2, len(items))
     setting_rows = (len(items) + setting_columns - 1) // setting_columns
 
-    title_suffix = "" if seed is None else f" (seed {seed})"
+    title_suffix = "" if trial_number is None else f" – Trial {trial_number}"
+    if seed is not None:
+        title_suffix += f" (seed {seed})"
     state_fig, state_axes = plt.subplots(4, 1, sharex=True, figsize=(8, 8), layout="constrained")
     norm_fig, norm_ax = plt.subplots(figsize=(8, 4), layout="constrained")
     figures.extend((state_fig, norm_fig))
@@ -62,22 +75,16 @@ def plot_craclf_results(
     for label, result in items:
         x = result["x_hist"]
         series = (*np.rad2deg(x).T, np.linalg.norm(x, axis=1))
-        if result["use_cp"] and result["use_adaptive"]:
-            style = dict(linewidth=1.6, alpha=1.0, zorder=3)
-        else:
-            style = dict(linewidth=1.0, alpha=0.3, zorder=2)
+        style = styles[label]
         for ax, values in zip(comparison_axes, series):
-            ax.plot(result["t"], values, "-", color=color_map[label], label=label, **style)
+            ax.plot(result["t"], values, "-", label=label, **style)
             if result["status"] != "completed":
-                ax.plot(result["t"][-1], values[-1], "x", color=color_map[label], markersize=9)
+                ax.plot(result["t"][-1], values[-1], "x", color=style["color"], markersize=9)
 
     for ax, ylabel in zip(comparison_axes, state_labels):
         ax.set_ylabel(ylabel)
         ax.margins(x=0.01)
         ax.grid(alpha=0.25)
-    for ax in (state_axes[0], norm_ax):
-        ax.xaxis.set_major_locator(MaxNLocator(nbins=8, steps=[1, 2, 3, 4, 5, 10]))
-        ax.legend(loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=2, frameon=False)
     state_axes[-1].set_xlabel("time (s)")
     norm_ax.set_xlabel("time (s)")
     state_fig.suptitle(f"Pendubot state comparison{title_suffix}")
@@ -85,24 +92,19 @@ def plot_craclf_results(
     norm_fig.suptitle(f"Pendubot state norm comparison{title_suffix}")
     norm_fig.set_label(f"{filename_prefix}_state_norm")
 
-    fig, axs = plt.subplots(2, 1, sharex=True, figsize=(8, 7))
+    fig, control_axes = plt.subplots(2, 1, sharex=True, figsize=(8, 7), layout="constrained")
     figures.append(fig)
     for label, result in items:
-        color = color_map[label]
-        axs[0].plot(result["t"], result["u_hist"], color=color, label=label)
-        axs[1].semilogy(
-            result["t"],
-            np.maximum(result["slack_hist"], 1e-12),
-            color=color,
-            label=label,
-        )
-    axs[0].set_ylabel("torque (N m)")
-    axs[1].set_ylabel("QP slack")
-    axs[1].set_xlabel("time (s)")
-    for ax in axs:
+        style = styles[label]
+        control_axes[0].plot(result["t"], result["u_hist"], label=label, **style)
+        slack = np.maximum(result["slack_hist"], 1e-12)
+        control_axes[1].semilogy(result["t"], slack, label=label, **style)
+    control_axes[0].set_ylabel("torque (N m)")
+    control_axes[1].set_ylabel("QP slack")
+    control_axes[1].set_xlabel("time (s)")
+    for ax in control_axes:
         ax.set_xlim(0.0, maximum_time)
-        ax.grid(True)
-        ax.legend()
+        ax.grid(alpha=0.25)
     fig.suptitle(f"Pendubot control and QP slack comparison{title_suffix}")
     fig.set_label(f"{filename_prefix}_control_slack")
 
@@ -110,39 +112,28 @@ def plot_craclf_results(
     figures.append(fig)
     panels = fig.subfigures(setting_rows, setting_columns, squeeze=False)
     for (label, result), panel in zip(items, panels.flat):
-        color = color_map[label]
+        style = styles[label]
         result_end_time = float(result["t"][-1])
         adim = result["a_hat_hist"].shape[1]
         axs = panel.subplots(adim + 2, 1, sharex=True)
         panel.suptitle(label)
-        for parameter_index, ax in enumerate(axs[:adim]):
-            ax.plot(
-                result["t"],
-                result["a_hat_hist"][:, parameter_index],
-                color=color,
-                label=r"$\hat a$",
-            )
-            ax.plot(
-                result["t"],
-                result["a_k_hist"][:, parameter_index],
-                "--",
-                color=color,
-                label=r"$a_k$",
-            )
-            ax.set_ylabel(f"a{parameter_index + 1}")
+        for i, ax in enumerate(axs[:adim]):
+            ax.plot(result["t"], result["a_hat_hist"][:, i], label=r"$\hat a$", **style)
+            ax.plot(result["t"], result["a_k_hist"][:, i], "--", label=r"$a_k$", **style)
+            ax.set_ylabel(f"a{i + 1}")
             ax.set_xlim(0.0, result_end_time)
-            ax.grid(True)
-        axs[-2].plot(result["t"], result["rho_hist"], color=color, label=r"$\rho$")
-        axs[-1].plot(result["t"], result["nu_hist"], color=color, label=r"$\nu(\rho)$")
+            ax.grid(alpha=0.25)
+        axs[-2].plot(result["t"], result["rho_hist"], label=r"$\rho$", **style)
+        axs[-1].plot(result["t"], result["nu_hist"], label=r"$\nu(\rho)$", **style)
         axs[-2].set_ylabel(r"$\rho$")
         axs[-1].set_ylabel(r"$\nu$")
         for ax in axs[-2:]:
             ax.set_xlim(0.0, result_end_time)
-            ax.grid(True)
+            ax.grid(alpha=0.25)
             ax.legend()
         axs[0].legend()
         axs[-1].set_xlabel("time (s)")
-    fig.suptitle("CRaCLF adaptation and OLACP identification")
+    fig.suptitle(f"CRaCLF adaptation and OLACP identification{title_suffix}")
     fig.set_label(f"{filename_prefix}_adaptation")
 
     acp_items = [(label, result) for label, result in items if result["use_cp"]]
@@ -151,7 +142,7 @@ def plot_craclf_results(
         figures.append(fig)
         panels = fig.subfigures(1, len(acp_items), squeeze=False)
         for (label, result), panel in zip(acp_items, panels.flat):
-            color = color_map[label]
+            color = styles[label]["color"]
             result_end_time = float(result["t"][-1])
             axs = panel.subplots(3, 1, sharex=True)
             panel.suptitle(label)
@@ -177,7 +168,7 @@ def plot_craclf_results(
                 ax.set_xlim(0.0, result_end_time)
                 ax.grid(True)
                 ax.legend()
-        fig.suptitle("ACP diagnostics")
+        fig.suptitle(f"ACP diagnostics{title_suffix}")
         fig.set_label(f"{filename_prefix}_acp_diagnostics")
 
     fig, ax = plt.subplots(figsize=(8, 4))
@@ -189,36 +180,79 @@ def plot_craclf_results(
     ax.set_xlabel("time (s)")
     ax.grid(True)
     ax.legend()
-    fig.suptitle("Pendubot recorded wind history")
+    fig.suptitle(f"Pendubot recorded wind history{title_suffix}")
     fig.set_label(f"{filename_prefix}_wind")
 
-    fig, ax = plt.subplots(figsize=(8, 6))
+    fig, fit_ax = plt.subplots(figsize=(8, 6), layout="constrained")
     figures.append(fig)
     for label, result in items:
         residual = result["fitted_uncertainty_hist"] - result["true_uncertainty_hist"]
-        ax.plot(result["t"], np.linalg.norm(residual, axis=1), color=color_map[label], label=label)
-    ax.set_xlim(0.0, maximum_time)
-    ax.set_xlabel("time (s)")
-    ax.set_ylabel(r"$\|Y_{\hat{\Theta}_j}(x_t)a_k-w_t\|_2$")
-    ax.grid(True)
-    ax.legend()
-    fig.suptitle("Pendubot uncertainty fitting error")
+        fit_ax.plot(result["t"], np.linalg.norm(residual, axis=1), label=label, **styles[label])
+    fit_ax.set_xlim(0.0, maximum_time)
+    fit_ax.set_xlabel("time (s)")
+    fit_ax.set_ylabel(r"$\|Y_{\hat{\Theta}_j}(x_t)a_k-w_t\|_2$")
+    fit_ax.grid(alpha=0.25)
+    fig.suptitle(f"Pendubot uncertainty fitting error{title_suffix}")
     fig.set_label(f"{filename_prefix}_uncertainty_fit")
 
-    plt.tight_layout()
+    for ax in (state_axes[0], norm_ax, control_axes[0], fit_ax):
+        ax.xaxis.set_major_locator(MaxNLocator(nbins=8, steps=[1, 2, 3, 4, 5, 10]))
+        ax.legend(loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=2, frameon=False)
+
     results_directory = Path(results_directory)
     results_directory.mkdir(parents=True, exist_ok=True)
     for figure in figures:
         filename = results_directory / f"{figure.get_label()}.{file_format}"
         figure.savefig(filename, format=file_format, dpi=300, bbox_inches="tight")
+        if not SHOW_FIGURES:
+            plt.close(figure)
     print(f"Saved {len(figures)} {file_format.upper()} figures to {results_directory}")
-    plt.show()
+    if SHOW_FIGURES:
+        plt.show()
 
     return figures
 
 
-def write_trial_summary(trials, config, results_directory, filename_prefix="pendubot"):
-    """Print and save the per-controller means of the paired trial statistics."""
+def controller_settings(runs, config, base_params):
+    """Summarize the basic Pendubot and controller settings saved with the trials."""
+    lines = ["", "Controller settings", "-------------------"]
+    for label, run in runs.items():
+        quantile = run["initial_quantile"] if run["use_cp"] else "-"
+        lines.append(
+            f"{label:<22} use_cp={run['use_cp']!s:<5}  use_adaptive={run['use_adaptive']!s:<5}  "
+            f"initial_quantile={quantile}"
+        )
+
+    params = {**base_params, **config}
+
+    def row(*keys):
+        fields = []
+        for key in keys:
+            if key not in params:
+                continue
+            value = params[key]
+            if np.ndim(value) == 2 and np.array_equal(value, np.diag(np.diag(value))):
+                value = f"diag({np.diag(value)})"
+            fields.append(f"{key} = {value}")
+        lines.append("    ".join(fields))
+
+    lines.extend(("", "Nominal Pendubot parameters"))
+    row("m1", "m2", "L1", "L2", "r1", "r2", "I1", "I2")
+    row("grav", "damping", "L_w", "c_w")
+    lines.extend(("", "CLF and adaptation"))
+    row("lqr_Q", "lqr_R", "clf_rate", "clf_goal_radius", "weight_slack")
+    row("Gamma_clf", "eta_clf", "epsilon")
+    row("a_lb", "a_ub", "a_hat_norm_max")
+    lines.extend(("", "Timing, learning and ACP"))
+    row("dt", "interval_duration", "I_length", "K", "main_initial_state")
+    row("K_pre", "B", "N_cal", "acp_lr", "delta_init", "delta_target")
+    return "\n".join(lines) + "\n"
+
+
+def write_trial_summary(
+    trials, config, results_directory, filename_prefix="pendubot", *, base_params=None
+):
+    """Print the comparison table and save it with the controller settings."""
     def state_columns(norms, start=0):
         windows = [x[start:] for x in norms if len(x) > start]
         if not windows:
@@ -280,19 +314,22 @@ def write_trial_summary(trials, config, results_directory, filename_prefix="pend
     ))
     summary = "\n".join(lines) + "\n"
     print(summary, end="")
+    if base_params is not None:
+        summary += controller_settings(paired_runs[0], config, base_params)
     path = Path(results_directory) / f"{filename_prefix}_summary.txt"
     path.write_text(summary, encoding="utf-8")
 
 
 def plot_craclf_trials(
-    trials, config, results_directory, *, trial_number=TRIAL_NUMBER, filename_prefix="pendubot"
+    trials, config, results_directory, *, trial_number=TRIAL_NUMBER, filename_prefix="pendubot",
+    base_params=None,
 ):
     """Plot aggregate coverage and the comparison for the selected trial."""
     if not isinstance(trial_number, (int, np.integer)) or not 1 <= trial_number <= len(trials):
         raise ValueError(f"trial_number must be an integer from 1 to {len(trials)}")
     results_directory = Path(results_directory)
     results_directory.mkdir(parents=True, exist_ok=True)
-    write_trial_summary(trials, config, results_directory, filename_prefix)
+    write_trial_summary(trials, config, results_directory, filename_prefix, base_params=base_params)
     paired_runs = [trial["results"] for trial in trials]
 
     intervals = np.arange(1, config["K"] + 1)
@@ -356,25 +393,30 @@ def plot_craclf_trials(
     fig.tight_layout()
     coverage_path = results_directory / f"{filename_prefix}_coverage.png"
     fig.savefig(coverage_path, dpi=300, bbox_inches="tight")
+    if not SHOW_FIGURES:
+        plt.close(fig)
     print(f"Saved coverage figure to {coverage_path}")
 
     trial = trials[trial_number - 1]
     seed = trial["uncertainty"]["seed"]
     print(f"Plotting trial {trial_number} (seed {seed})")
     plot_craclf_results(
-        trial["results"], results_directory=results_directory, seed=seed,
+        trial["results"], results_directory=results_directory, trial_number=trial_number, seed=seed,
         filename_prefix=f"{filename_prefix}_trial_{trial_number}",
     )
 
 
 if __name__ == "__main__":
+    if not SHOW_FIGURES:
+        plt.ioff()
     results_path = Path(sys.argv[1]) if len(sys.argv) > 1 else RESULTS_DIRECTORY / RESULTS_FILENAME
     with results_path.open("rb") as stream:
         data = pickle.load(stream)
     if "trials" in data:
         prefix = "pendubot" if results_path.name == RESULTS_FILENAME else results_path.stem
         plot_craclf_trials(
-            data["trials"], data["config"], results_path.parent, filename_prefix=prefix
+            data["trials"], data["config"], results_path.parent, filename_prefix=prefix,
+            base_params=data.get("base_params"),
         )
     else:
         plot_craclf_results(
