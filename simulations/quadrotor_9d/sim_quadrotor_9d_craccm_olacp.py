@@ -1,10 +1,18 @@
 """Algorithm 1 and CRaCCM for the nine-state quadrotor."""
 
 import copy
+import os
 import pickle
 import sys
 import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from functools import partial
 from pathlib import Path
+
+# Limit numerical libraries to one thread per worker before Matplotlib imports NumPy.
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["OMP_NUM_THREADS"] = "1"
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -17,6 +25,40 @@ from geodesic_solver import GeodesicSolver
 from motion_planner import MotionPlanner
 from olacp import OLACP
 from systems.quadrotor_9d.quadrotor_9d import QUADROTOR_9D
+
+
+RESULTS_DIRECTORY = Path(__file__).resolve().parent / "results"
+PAYLOAD_RANGE = (0.04, 0.08)
+PEAK_WIND = np.array([2.0, -1.5, 0.4])  # m/s
+PEAK_SCALE_RANGE = (0.88, 1.12)
+GUST_PERIOD_RANGE = (10, 14)  # intervals
+
+
+def generate_uncertainty(seed, interval_count):
+    """Draw a fixed payload and repeating gusts along a fixed direction for one flight."""
+    rng = np.random.default_rng(seed)
+    payload = rng.uniform(*PAYLOAD_RANGE)
+    period = rng.integers(*GUST_PERIOD_RANGE, endpoint=True)
+    peak = PEAK_WIND * rng.uniform(*PEAK_SCALE_RANGE, size=3)
+    profile = np.sin(np.pi * np.arange(interval_count) / period)**2
+    return {
+        "seed": seed,
+        "payload": payload,
+        "period": period,
+        "peak_wind": peak,
+        "wind_schedule": profile[:, None] * peak,
+    }
+
+
+def set_uncertainty_schedule(system, uncertainty, config):
+    wind = uncertainty["wind_schedule"]
+    duration = config["interval_duration"]
+
+    def uncertainty_schedule(t):
+        index = min(int(max(t, 0.0) / duration), len(wind) - 1)
+        return {"wind_velocity": wind[index], "payload": uncertainty["payload"]}
+
+    system.uncertainty_schedule = uncertainty_schedule
 
 
 def pretraining_control(system, x, t, config):
@@ -46,7 +88,7 @@ def pretraining_control(system, x, t, config):
     return np.r_[thrust, np.linalg.solve(system.g(x)[6:9, 1:], eta_dot)]
 
 
-def run_pretraining(system, olacp, config, plot=True):
+def run_pretraining(system, olacp, config, uncertainty, plot_directory=None):
     """Pretrain the representation and collect initial OLACP calibration scores."""
     K_pre = config["K_pre"]
     B = config["B"]
@@ -56,14 +98,9 @@ def run_pretraining(system, olacp, config, plot=True):
     expected_score_count = min(len(olacp.S_cal) + K_pre, config["N_cal"])
     t_pre = np.arange(K_pre * I_length, dtype=float) * dt
 
-    rng = np.random.default_rng(config["pretraining_seed"])
+    set_uncertainty_schedule(system, uncertainty, config)
+    rng = np.random.default_rng(config["excitation_seed"])
     pretrain_config = dict(config, pretrain_phases=rng.uniform(0, 2 * np.pi, 3))
-    indices = np.arange(K_pre) % B
-    wind_phase = 2 * np.pi * indices / B
-    wind_x = 3.0 * np.sin(wind_phase)
-    wind_y = 3.0 * np.cos(wind_phase)
-    wind_z = np.sin(wind_phase + np.pi / 4)
-    schedule_values = np.vstack((wind_x, wind_y, wind_z)) * config.get("wind_scale", 1.0)
     system.set_representation(olacp.Theta)
     x = config["pretrain_initial_state"].copy()
     x_hist = np.zeros((len(t_pre), system.xdim))
@@ -77,13 +114,6 @@ def run_pretraining(system, olacp, config, plot=True):
     fitted_uncertainty_hist = np.full((len(t_pre), system.xdim), np.nan)
 
     for interval_index in range(K_pre):
-        wind = schedule_values[:, interval_index]
-        payload = rng.uniform(*config["pretrain_payload_range"])
-
-        def uncertainty_schedule(_t):
-            return {"wind_velocity": wind, "payload": payload}
-
-        system.uncertainty_schedule = uncertainty_schedule
         for interval_sample_index in range(I_length):
             sample_index = interval_index * I_length + interval_sample_index
             t = float(t_pre[sample_index])
@@ -153,14 +183,19 @@ def run_pretraining(system, olacp, config, plot=True):
         "uncertainty_fitting_error": uncertainty_fitting_error,
         "true_uncertainty_hist": true_uncertainty_hist,
         "fitted_uncertainty_hist": fitted_uncertainty_hist,
-        "uncertainty_schedule_values": schedule_values,
+        "uncertainty": uncertainty,
         "quantile": quantile,
     }
-    print(f"Pretraining complete: quantile Q_k={quantile:.3e}; final fitted a_k={olacp.a_k}")
+    print(f"Pretraining complete: Q_k={quantile:.3e}, final a_k={olacp.a_k}", flush=True)
 
-    if plot:
-        results_directory = Path(__file__).resolve().parent / "results"
-        results_directory.mkdir(exist_ok=True)
+    if plot_directory is not None:
+        results_directory = Path(plot_directory)
+        results_directory.mkdir(parents=True, exist_ok=True)
+
+        def save(fig, name):
+            filename = results_directory / f"quadrotor_9d_pretraining_{name}.png"
+            fig.savefig(filename, dpi=300, bbox_inches="tight")
+            plt.close(fig)
 
         fig, axs = plt.subplots(3, 3, sharex=True, figsize=(10, 8))
         for state_index, ax in enumerate(axs.flat):
@@ -171,9 +206,7 @@ def run_pretraining(system, olacp, config, plot=True):
         axs[-1, 1].set_xlabel("time (s)")
         axs[-1, 2].set_xlabel("time (s)")
         fig.suptitle("Pretraining: states")
-        fig.savefig(
-            results_directory / "quadrotor_9d_pretraining_states.png", dpi=300, bbox_inches="tight"
-        )
+        save(fig, "states")
 
         fig, axs = plt.subplots(system.udim, 1, sharex=True, figsize=(8, 8))
         for input_index, ax in enumerate(np.atleast_1d(axs)):
@@ -182,11 +215,7 @@ def run_pretraining(system, olacp, config, plot=True):
             ax.grid(True)
         np.atleast_1d(axs)[-1].set_xlabel("time (s)")
         fig.suptitle("Pretraining: control inputs")
-        fig.savefig(
-            results_directory / "quadrotor_9d_pretraining_controls.png",
-            dpi=300,
-            bbox_inches="tight",
-        )
+        save(fig, "controls")
 
         fig, axs = plt.subplots(
             system.theta_shape[0], system.theta_shape[1], sharex=True, figsize=(12, 10)
@@ -199,11 +228,7 @@ def run_pretraining(system, olacp, config, plot=True):
                 ax.grid(True)
         axs[-1, 0].set_xlabel("time (s)")
         fig.suptitle("Pretraining: representation parameters (Theta)")
-        fig.savefig(
-            results_directory / "quadrotor_9d_pretraining_representation.png",
-            dpi=300,
-            bbox_inches="tight",
-        )
+        save(fig, "representation")
 
         fig, axs = plt.subplots(system.adim, 1, sharex=True, figsize=(8, 6))
         for i, ax in enumerate(np.atleast_1d(axs)):
@@ -212,11 +237,7 @@ def run_pretraining(system, olacp, config, plot=True):
             ax.grid(True)
         np.atleast_1d(axs)[-1].set_xlabel("time (s)")
         fig.suptitle("Pretraining: fitted parameters (a_k)")
-        fig.savefig(
-            results_directory / "quadrotor_9d_pretraining_fitted_parameters.png",
-            dpi=300,
-            bbox_inches="tight",
-        )
+        save(fig, "fitted_parameters")
 
         fig, axs = plt.subplots(5, 1, sharex=True, figsize=(8, 10))
         for ax, component in zip(axs, (3, 4, 5, 6, 7)):
@@ -227,24 +248,15 @@ def run_pretraining(system, olacp, config, plot=True):
             ax.legend()
         axs[-1].set_xlabel("time (s)")
         fig.suptitle(r"Pretraining: $Y_\Theta(x)a_k$ versus true uncertainty")
-        fig.savefig(
-            results_directory / "quadrotor_9d_pretraining_uncertainty_fit.png",
-            dpi=300,
-            bbox_inches="tight",
-        )
+        save(fig, "uncertainty")
 
         fig, ax = plt.subplots(figsize=(8, 4))
-        ax.semilogy(t_pre, np.maximum(uncertainty_fitting_error, 1e-16))
+        ax.semilogy(t_pre, np.sqrt(uncertainty_fitting_error))
         ax.set_xlabel("time (s)")
-        ax.set_ylabel("squared uncertainty fitting error")
+        ax.set_ylabel(r"$\|Y_{\hat{\Theta}_j}(x_t)a_k-w_t\|_2$")
+        ax.set_title("Pretraining uncertainty fitting error")
         ax.grid(True)
-        fig.savefig(
-            results_directory / "quadrotor_9d_pretraining_prediction_loss.png",
-            dpi=300,
-            bbox_inches="tight",
-        )
-
-        plt.show()
+        save(fig, "uncertainty_fit")
 
     return olacp, history
 
@@ -301,25 +313,13 @@ def build_waypoint_cost_guide(waypoints, interval_duration, config=None):
     return position_reference
 
 
-def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, label=None):
-    """Run one 9D experiment with a CP score window for the selected adaptation mode."""
-    if bool(system.use_cp) != bool(use_cp) or bool(system.use_adaptive) != bool(use_adaptive):
-        raise ValueError("The system must be constructed with the requested controller flags")
-
+def run_craccm_simulation(system, online_olacp, config, uncertainty, label):
+    """Track this controller's certainty-equivalent MPC reference on the shared flight."""
+    use_cp = system.use_cp
+    use_adaptive = system.use_adaptive
     K = config["K"]
     interval_duration = config["interval_duration"]
-
-    wind_x = np.array([1.6, 2.4, 1.0, 2.0, 1.2])
-    wind_y = np.array([-1.2, -0.6, -2.0, -1.6, -0.8])
-    wind_z = np.array([0.4, 0.8, -0.4, 0.6, 0.0])
-    wind_pattern = np.vstack((wind_x, wind_y, wind_z)) * config.get("wind_scale", 1.0)
-    schedule_values = wind_pattern[:, np.arange(K) % wind_pattern.shape[1]]
-
-    def uncertainty_schedule(t):
-        index = int(np.floor(max(float(t), 0.0) / interval_duration)) % wind_pattern.shape[1]
-        return {"wind_velocity": wind_pattern[:, index]}
-
-    system.uncertainty_schedule = uncertainty_schedule
+    set_uncertainty_schedule(system, uncertainty, config)
     online_olacp.clear_buffers()
     if online_olacp._representation_intervals:
         raise RuntimeError("The pretrained OLACP contains an incomplete representation block")
@@ -342,9 +342,6 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     dt = config["dt"]
     t_full = np.arange(K * I_length, dtype=float) * dt
     t_hist = t_full.copy()
-    run_label = label or (
-        f"{'ACP' if use_cp else 'No ACP'} + {'adaptive' if use_adaptive else 'non-adaptive'}"
-    )
     waypoints = np.asarray(config["nominal_waypoints"], dtype=float)
     if waypoints.shape != (K + 1, 3) or not np.all(np.isfinite(waypoints)):
         raise ValueError(f"nominal_waypoints must be finite with shape {(K + 1, 3)}")
@@ -436,6 +433,7 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     failure_reason = None
     failure_time = None
     failure_rho = None
+    solver_message = None
     last_sample_index = -1
 
     def record_terminal_sample(index, sample_time, state, held_u, held_u_d, held_slack):
@@ -474,6 +472,15 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     plan_start_step = 0
     for sample_index, t in enumerate(t_full):
         last_sample_index = sample_index
+        x_hist[sample_index] = x
+        x_d_hist[sample_index] = x_d
+        a_hat_hist[sample_index] = a_hat
+        rho_hist[sample_index] = rho
+        nu_hist[sample_index] = system.nu_ccm(rho)
+        if use_cp:
+            quantile_hist[sample_index] = system.cp_quantile
+        theta_hist[sample_index] = system.Theta_hat
+
         model_a_hat = a_hat if use_adaptive else np.zeros(system.adim)
         if sample_index % replan_steps == 0:
             planning_start = time.perf_counter()
@@ -492,7 +499,10 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
                     u_previous=u_d,
                 )
             except RuntimeError as error:
-                raise RuntimeError(f"{run_label}: waypoint MPC failed at t={t:.3f}") from error
+                status = "solver_failed"
+                failure_reason = "mpc"
+                solver_message = str(error)
+                break
             plan_start_step = sample_index
             mpc_solve_time_hist[sample_index] = time.perf_counter() - planning_start
             mpc_iterations_hist[sample_index] = planner.last_mpc_stats["iterations"]
@@ -500,25 +510,25 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         mpc_horizon_steps_hist[sample_index] = planner.last_mpc_stats["horizon_steps"]
         input_index = (sample_index - plan_start_step) // int(round(mpc_dt / dt))
         u_d = predicted_inputs[:, input_index].copy()
-        x_hist[sample_index] = x
-        x_d_hist[sample_index] = x_d
-        a_hat_hist[sample_index] = a_hat
-        rho_hist[sample_index] = rho
-        nu_hist[sample_index] = system.nu_ccm(rho)
-        if use_cp:
-            quantile_hist[sample_index] = system.cp_quantile
-        theta_hist[sample_index] = system.Theta_hat
-
-        u, slack = system.ctrl_craccm(
-            x,
-            a_hat,
-            x_d,
-            u_d,
-            geodesic_solver,
-            use_qpsolvers=config["use_qpsolvers"],
-            use_slack=True,
-            verify_geodesic=config["verify_geodesic"],
-        )
+        try:
+            u, slack = system.ctrl_craccm(
+                x,
+                a_hat,
+                x_d,
+                u_d,
+                geodesic_solver,
+                use_qpsolvers=config["use_qpsolvers"],
+                use_slack=True,
+                verify_geodesic=config["verify_geodesic"],
+                enforce_input_limits=True,
+            )
+        except ValueError as error:
+            if str(error) != "The CRaCCM QP solver did not return a solution":
+                raise
+            status = "solver_failed"
+            failure_reason = "qp"
+            solver_message = str(error)
+            break
         u_hist[sample_index] = np.asarray(u).reshape(system.udim)
         u_d_hist[sample_index] = u_d
         energy_hist[sample_index] = system.Erem
@@ -552,9 +562,10 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
                 )
                 break
             if not solution.success:
-                raise RuntimeError(
-                    f"{run_label}: extended dynamics failed at t={t:.3f}: {solution.message}"
-                )
+                status = "solver_failed"
+                failure_reason = "integration"
+                solver_message = solution.message
+                break
             x_ext = solution.y[:, -1]
             x = x_ext[: system.xdim]
             a_hat = x_ext[system.xdim : rho_index]
@@ -607,6 +618,9 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
                 system.set_representation(representation_update["Theta"])
             online_olacp.clear_buffers()
 
+    if status == "solver_failed":
+        failure_time = float(t_hist[last_sample_index])
+        failure_rho = rho_hist[last_sample_index]
     if status != "completed" and np.all(np.isfinite(x_hist[last_sample_index])):
         true_uncertainty_hist[last_sample_index] = system.true_uncertainty(
             x_hist[last_sample_index], t_hist[last_sample_index]
@@ -649,17 +663,18 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     }
 
     tracking_error = np.linalg.norm(x_hist - x_d_hist, axis=1)
+    planning_times = mpc_solve_time_hist[mpc_replan_hist]
     metrics = {
         "rms_error": float(np.sqrt(np.mean(tracking_error**2))),
         "max_error": float(np.max(tracking_error)),
-        "max_control": float(np.nanmax(np.linalg.norm(u_hist, axis=1))),
-        "max_slack": float(np.nanmax(slack_hist)),
+        "max_control": float(np.fmax.reduce(np.linalg.norm(u_hist, axis=1))),
+        "max_slack": float(np.fmax.reduce(slack_hist)),
         "total_mpc_solve_time": float(np.nansum(mpc_solve_time_hist)),
         "mpc_replan_count": int(np.count_nonzero(mpc_replan_hist)),
-        "mean_mpc_solve_time": float(np.mean(mpc_solve_time_hist[mpc_replan_hist])),
+        "mean_mpc_solve_time": float(planning_times.mean()) if planning_times.size else np.nan,
     }
     result = {
-        "label": run_label,
+        "label": label,
         "use_cp": bool(use_cp),
         "use_adaptive": bool(use_adaptive),
         "cp_score_kind": "fitted_model_residual" if use_adaptive else "total_uncertainty",
@@ -691,7 +706,7 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         "score_hist": np.asarray(score_hist),
         "delta_hist": np.asarray(delta_hist),
         "miscoverage_hist": np.asarray(miscoverage_hist),
-        "uncertainty_schedule_values": schedule_values,
+        "solver_message": solver_message,
         "status": status,
         "failure_reason": failure_reason,
         "failure_time": failure_time,
@@ -701,25 +716,51 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         "final_theta": online_olacp.Theta.copy(),
     }
 
-    failure_summary = ""
-    if failure_reason is not None:
-        failure_summary = (
-            f", failure_reason={failure_reason}, failure_time={failure_time:.6f}, "
-            f"failure_rho={failure_rho:.3e}"
-        )
-    print(
-        f"{run_label}: status={status}{failure_summary}, "
-        f"rms_error={metrics['rms_error']:.3e}, "
-        f"max_error={metrics['max_error']:.3e}, max|u|={metrics['max_control']:.3e}, "
-        f"max_slack={metrics['max_slack']:.3e}, "
-        f"mpc_solves={metrics['mpc_replan_count']}, "
-        f"mpc_time={metrics['total_mpc_solve_time']:.2f}s"
-    )
     return result
 
 
-def main():
-    """Edit this setup, pretrain the uncertainty model and run the four controllers."""
+def run_trial(seed, *, config, base_params, pretrained_olacp, total_scores):
+    uncertainty = generate_uncertainty(seed, config["K"])
+    trial_params = dict(base_params, Theta_init=pretrained_olacp.Theta)
+    settings = (
+        ("ACP + adaptive", True, True),
+        ("No ACP + adaptive", False, True),
+        ("ACP + non-adaptive", True, False),
+        ("No ACP + non-adaptive", False, False),
+    )
+    results = {}
+    for label, use_cp, use_adaptive in settings:
+        system = QUADROTOR_9D(dict(trial_params, use_cp=use_cp, use_adaptive=use_adaptive))
+        run_olacp = copy.deepcopy(pretrained_olacp)
+        if use_cp and not use_adaptive:
+            run_olacp.S_cal.clear()
+            run_olacp.S_cal.extend(total_scores)
+        results[label] = run_craccm_simulation(system, run_olacp, config, uncertainty, label)
+    return {"uncertainty": uncertainty, "results": results}
+
+
+def print_trial_diagnostics(trial, number, total):
+    lines = [f"\nTrial {number}/{total} (seed {trial['uncertainty']['seed']})"]
+    for label, result in trial["results"].items():
+        metrics = result["metrics"]
+        reason = result["failure_reason"]
+        detail = f" ({reason})" if reason else ""
+        lines.append(
+            f"  {label}: status={result['status']}{detail}, t_final={result['t'][-1]:.3f} s, "
+            f"RMS={metrics['rms_error']:.3e}, peak={metrics['max_error']:.3e}, "
+            f"max|u|={metrics['max_control']:.3e}, max slack={metrics['max_slack']:.3e}, "
+            f"MPC solves={metrics['mpc_replan_count']}, "
+            f"MPC time={metrics['total_mpc_solve_time']:.2f}s"
+        )
+        if result["solver_message"]:
+            lines.append(f"    {result['solver_message']}")
+    print("\n".join(lines), flush=True)
+
+
+def main(num_trials=30, *, results_directory=RESULTS_DIRECTORY, workers=1):
+    """Pretrain once and compare all four controllers on each quadrotor flight."""
+    if num_trials < 1:
+        raise ValueError("num_trials must be positive")
     K_pre = 64
     N_cal = 32
     K = 30
@@ -747,8 +788,10 @@ def main():
     delta_target = 0.1
     delta_init = 0.1
     theta_seed = 42
+    pretraining_seed = 0
+    trial_seeds = list(range(70_000, 70_000 + num_trials))
     representation_lr = 1e-4
-    physical_gamma = 0.015
+    physical_gamma = 0.45
     payload_physical_boost = 9.7e-4
     gamma_regularization = 1e-5
 
@@ -768,6 +811,7 @@ def main():
     spatial_period = 12.0
     spatial_amplitude = np.array([0.45, 0.30])
     spatial_climb_rate = 0.03
+    omega = 2 * np.pi / spatial_period
     waypoint_times = interval_duration * np.arange(K + 1)
     phase = 2 * np.pi * waypoint_times / spatial_period
     nominal_waypoints = np.column_stack(
@@ -786,16 +830,21 @@ def main():
         "dt": dt,
         "interval_duration": interval_duration,
         "I_length": I_length,
-        "pretraining_seed": 20260930,
+        "pretraining_seed": pretraining_seed,
+        "excitation_seed": 20260930,
+        "trial_seeds": trial_seeds,
         "theta_seed": theta_seed,
         "representation_lr": representation_lr,
         "acp_lr": acp_lr,
         "delta_target": delta_target,
         "delta_init": delta_init,
         "pretrain_initial_state": np.zeros(QUADROTOR_9D.xdim),
-        "pretrain_excitation_amplitude": np.array([1.2, 1.0, 0.25]),
-        "pretrain_angular_frequency": np.array([0.8, 0.7, 0.31]),
-        "pretrain_payload_range": (0.07, 0.15),
+        "pretrain_excitation_amplitude": np.r_[spatial_amplitude, 0.25],
+        "pretrain_angular_frequency": np.array([omega, 2 * omega, 0.31]),
+        "payload_range": PAYLOAD_RANGE,
+        "peak_wind": PEAK_WIND,
+        "peak_scale_range": PEAK_SCALE_RANGE,
+        "gust_period_range": GUST_PERIOD_RANGE,
         "reference_initial_state": reference_initial_state,
         "tracking_initial_offset": np.zeros(QUADROTOR_9D.xdim),
         # Preserve the analytic guide; use "natural_cubic" for custom waypoints.
@@ -812,7 +861,6 @@ def main():
         "physical_gamma": physical_gamma,
         "payload_physical_boost": payload_physical_boost,
         "gamma_regularization": gamma_regularization,
-        "wind_scale": 1.0,
         "rho_divergence_threshold": 1e4,
         "geodesic_degree": 2,
         "geodesic_nodes": 4,
@@ -854,17 +902,14 @@ def main():
         Y_Theta=pretrain_system.Y_Theta,
         representation_loss_gradient=pretrain_system.representation_loss_gradient,
     )
-    pretrained_olacp, pretraining_history = run_pretraining(
-        pretrain_system, olacp, config, plot=True
-    )
-    pretrained_theta = pretrained_olacp.Theta.copy()
-    pretrained_a_k = pretrained_olacp.a_k.copy()
-    pretrained_scores = np.asarray(pretrained_olacp.S_cal).copy()
-    pretrained_delta = float(pretrained_olacp.delta)
-    pretrained_interval_index = int(pretrained_olacp.interval_index)
-    pretrained_update_index = int(pretrained_olacp.representation_update_index)
+    results_directory = Path(results_directory)
+    pretraining_uncertainty = generate_uncertainty(pretraining_seed, K_pre)
+    with plt.ioff():
+        pretrained_olacp, pretraining_history = run_pretraining(
+            pretrain_system, olacp, config, pretraining_uncertainty, results_directory
+        )
 
-    pretrained_total_scores = pretraining_history["total_uncertainty_score_hist"][-N_cal:]
+    pretrained_theta = pretrained_olacp.Theta
     gram = pretrained_theta.T @ pretrained_theta + gamma_regularization * np.eye(QUADROTOR_9D.adim)
     gamma = physical_gamma * np.linalg.inv(gram)
     gamma = 0.5 * (gamma + gamma.T)
@@ -878,65 +923,45 @@ def main():
     np.linalg.cholesky(gamma)
     base_params["Gamma_ccm"] = gamma
 
-    settings = (
-        ("ACP + adaptive", True, True),
-        ("No ACP + adaptive", False, True),
-        ("ACP + non-adaptive", True, False),
-        ("No ACP + non-adaptive", False, False),
+    # Each controller binds its callbacks to its own plant before the rollout.
+    pretrained_olacp.Y_Theta = None
+    pretrained_olacp.representation_loss_gradient = None
+    run = partial(
+        run_trial,
+        config=config,
+        base_params=base_params,
+        pretrained_olacp=pretrained_olacp,
+        total_scores=pretraining_history["total_uncertainty_score_hist"][-N_cal:],
     )
-    results = {}
-    for label, use_cp, use_adaptive in settings:
-        run_params = dict(
-            base_params,
-            Theta_init=pretrained_theta.copy(),
-            use_cp=use_cp,
-            use_adaptive=use_adaptive,
-        )
-        run_system = QUADROTOR_9D(run_params)
-        run_olacp = copy.deepcopy(pretrained_olacp)
-        if np.shares_memory(run_olacp.Theta, pretrained_olacp.Theta):
-            raise RuntimeError(f"{label}: online and pretrained OLACP objects share Theta memory")
-        if use_cp and not use_adaptive:
-            run_olacp.S_cal.clear()
-            run_olacp.S_cal.extend(pretrained_total_scores)
-        results[label] = run_craccm_simulation(
-            run_system, run_olacp, config, use_cp, use_adaptive, label=label
-        )
+    trials = [None] * num_trials
+    if workers > 1:
+        with ProcessPoolExecutor(max_workers=min(workers, num_trials)) as pool:
+            futures = {pool.submit(run, seed): i for i, seed in enumerate(trial_seeds)}
+            for future in as_completed(futures):
+                i = futures[future]
+                trials[i] = future.result()
+                print_trial_diagnostics(trials[i], i + 1, num_trials)
+    else:
+        for i, seed in enumerate(trial_seeds):
+            trials[i] = run(seed)
+            print_trial_diagnostics(trials[i], i + 1, num_trials)
 
-    if not np.array_equal(pretrained_olacp.Theta, pretrained_theta):
-        raise RuntimeError("A main simulation mutated the pretrained Theta")
-    if not np.array_equal(pretrained_olacp.a_k, pretrained_a_k):
-        raise RuntimeError("A main simulation mutated the pretrained a_k")
-    if not np.array_equal(np.asarray(pretrained_olacp.S_cal), pretrained_scores):
-        raise RuntimeError("A main simulation mutated the pretrained calibration set")
-    if pretrained_olacp.delta != pretrained_delta:
-        raise RuntimeError("A main simulation mutated the pretrained adaptive delta")
-    if pretrained_olacp.interval_index != pretrained_interval_index:
-        raise RuntimeError("A main simulation mutated the pretrained interval index")
-    if pretrained_olacp.representation_update_index != pretrained_update_index:
-        raise RuntimeError("A main simulation mutated the pretrained representation-update index")
-
-    desired_trajectories = {
-        label: result["desired_trajectory"] for label, result in results.items()
-    }
-
-    results_directory = Path(__file__).resolve().parent / "results"
-    results_directory.mkdir(exist_ok=True)
-    results_filename = results_directory / "sim_quadrotor_9d_craccm_results.pkl"
+    results_filename = results_directory / "sim_quadrotor_9d_craccm_trials.pkl"
     with results_filename.open("wb") as stream:
         pickle.dump(
             {
                 "config": config,
                 "base_params": base_params,
                 "pretraining_history": pretraining_history,
-                "desired_trajectories": desired_trajectories,
-                "results": results,
+                "trials": trials,
             },
             stream,
+            protocol=pickle.HIGHEST_PROTOCOL,
         )
     print(f"Saved results to {results_filename}")
-    return pretraining_history, desired_trajectories, results
+
+    return pretraining_history, trials
 
 
 if __name__ == "__main__":
-    main()
+    main(workers=10)
