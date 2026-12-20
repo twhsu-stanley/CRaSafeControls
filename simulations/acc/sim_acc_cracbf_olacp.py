@@ -1,19 +1,75 @@
-"""Algorithm 1 and CRaCBF for adaptive cruise control (acc)"""
+"""Algorithm 1 and CRaCBF for adaptive cruise control (ACC)"""
 
 import copy
 import os
 import pickle
 import sys
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from functools import partial
 from pathlib import Path
+
+# Limit numerical libraries to one thread per worker before Matplotlib imports NumPy.
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["OMP_NUM_THREADS"] = "1"
 
 import matplotlib.pyplot as plt
 import numpy as np
 from scipy.integrate import solve_ivp
 
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../../")))
+sys.path.append(str(Path(__file__).resolve().parents[2]))
 
 from olacp import OLACP
 from systems.acc.acc import ACC
+
+
+RESULTS_DIRECTORY = Path(__file__).resolve().parent / "results"
+PEAK_DECLINE_RANGE = (9.0, 10.0)  # degrees downhill
+PEAK_WIND_RANGE = (12.0, 20.0)  # m/s tailwind
+PEAK_SLOWDOWN_RANGE = (4.1, 4.2)  # m/s below nominal lead speed
+START_RANGE = (0, 3)  # intervals before each profile starts
+RISE_RANGE = (6, 8)  # intervals to peak, with an equal return time
+
+
+def generate_uncertainty(seed, interval_count):
+    """Synchronize lead slowdown with downhill grade and draw the tailwind independently."""
+    rng = np.random.default_rng(seed)
+    # Retain all three timing draws to reproduce the validated schedules for each seed.
+    period = 2 * rng.integers(*RISE_RANGE, size=3, endpoint=True)
+    start = rng.integers(*START_RANGE, size=3, endpoint=True)
+    elapsed = np.maximum(np.arange(interval_count)[:, None] - start, 0)
+    grade, wind, _ = np.sin(np.pi * ((elapsed % period) / period).T)**2
+    return {
+        "seed": seed,
+        "decline_angle_schedule": rng.uniform(*PEAK_DECLINE_RANGE) * grade,
+        "wind_schedule": rng.uniform(*PEAK_WIND_RANGE) * wind,
+        "delta_lead_schedule": -rng.uniform(*PEAK_SLOWDOWN_RANGE) * grade,
+    }
+
+
+def set_uncertainty_schedule(system, uncertainty, config):
+    """Hold each scheduled environmental input constant for one interval."""
+    duration = config["interval_duration"]
+    mass = config["mass"]
+    drag = (config["beta_1"], config["beta_2"], config["beta_3"], config["beta_4"])
+    d0 = mass * config["gravity"] * np.sin(np.deg2rad(uncertainty["decline_angle_schedule"]))
+    wind = uncertainty["wind_schedule"]
+    delta_lead = uncertainty["delta_lead_schedule"]
+    a4 = delta_lead / config["lead_velocity_scale"]
+    if np.any(a4 < system.a_lb[3]) or np.any(a4 > system.a_ub[3]):
+        raise ValueError("The lead velocity schedule is outside the a_4 bounds")
+
+    def uncertainty_schedule(t):
+        index = min(int(max(t, 0.0) / duration), len(d0) - 1)
+        return {
+            "d0": d0[index],
+            "wind_velocity": wind[index],
+            "delta_lead_velocity": delta_lead[index],
+            "mass": mass,
+            "drag_coefficients": drag,
+        }
+
+    system.uncertainty_schedule = uncertainty_schedule
 
 
 def pretraining_control(x, t, config):
@@ -34,41 +90,23 @@ def pretraining_control(x, t, config):
     return input_command, float(velocity_command), float(gap_reference)
 
 
-def run_pretraining(system, olacp, config, plot=True):
+def representation_lr(update_index, *, scale):
+    return scale / np.sqrt(update_index)
+
+
+def run_pretraining(system, olacp, config, uncertainty, plot_directory=None):
     """Pretrain the representation and collect initial OLACP calibration scores."""
     K_pre = config["K_pre"]
     I_length = config["I_length"]
     dt = config["dt"]
-    interval_duration = config["interval_duration"]
     expected_score_count = min(len(olacp.S_cal) + K_pre, config["N_cal"])
-    mass = config["mass"]
-    drag_coefficients = (config["beta_1"], config["beta_2"], config["beta_3"], config["beta_4"])
     nominal_lead_velocity = config["nominal_lead_velocity"]
     u_min = config["u_min"]
     u_max = config["u_max"]
     t_pre = np.arange(K_pre * I_length, dtype=float) * dt
 
-    pretrain_phase = 2.0 * np.pi * np.arange(K_pre) / K_pre
-    d0_schedule = mass * config["gravity"] * np.sin(
-        np.deg2rad(5.0 * np.sin(pretrain_phase + 0.2))
-    )
-    wind_schedule = 2.0 + 3.0 * np.sin(0.7 * pretrain_phase - 0.1)
-    delta_lead_schedule = -2.0 + 0.5 * np.sin(0.9 * pretrain_phase)
-
-    def schedule_index(t):
-        return min(int(np.floor(max(float(t), 0.0) / interval_duration)), K_pre - 1)
-
-    def uncertainty_schedule(t):
-        index = schedule_index(t)
-        return {
-            "d0": d0_schedule[index],
-            "wind_velocity": wind_schedule[index],
-            "delta_lead_velocity": delta_lead_schedule[index],
-            "mass": mass,
-            "drag_coefficients": drag_coefficients,
-        }
-
-    system.uncertainty_schedule = uncertainty_schedule
+    set_uncertainty_schedule(system, uncertainty, config)
+    delta_lead_schedule = uncertainty["delta_lead_schedule"]
     system.set_representation(olacp.Theta)
     x = config["pretrain_initial_state"].copy()
     x_hist = np.zeros((len(t_pre), system.xdim))
@@ -165,6 +203,7 @@ def run_pretraining(system, olacp, config, plot=True):
         raise RuntimeError("The expert pretraining input exceeded its upper bound")
 
     uncertainty_fitting_error = np.sum((fitted_uncertainty_hist - true_uncertainty_hist)**2, axis=1)
+    quantile = olacp.compute_quantile()
     history = {
         "t": t_pre,
         "x_hist": x_hist,
@@ -179,20 +218,18 @@ def run_pretraining(system, olacp, config, plot=True):
         "uncertainty_fitting_error": uncertainty_fitting_error,
         "true_uncertainty_hist": true_uncertainty_hist,
         "fitted_uncertainty_hist": fitted_uncertainty_hist,
-        "d0_schedule": d0_schedule,
-        "wind_schedule": wind_schedule,
-        "delta_lead_schedule": delta_lead_schedule,
+        "quantile": quantile,
     }
 
     print(
-        f"expert pretraining: v=[{np.min(x_hist[:, 1]):.3f}, {np.max(x_hist[:, 1]):.3f}] m/s, "
-        f"z=[{np.min(x_hist[:, 2]):.3f}, {np.max(x_hist[:, 2]):.3f}] m"
+        f"Pretraining complete: Q_0={quantile:.3e}, "
+        f"v=[{np.min(x_hist[:, 1]):.3f}, {np.max(x_hist[:, 1]):.3f}] m/s, "
+        f"z=[{np.min(x_hist[:, 2]):.3f}, {np.max(x_hist[:, 2]):.3f}] m",
+        flush=True,
     )
 
-    if plot:
-        results_directory = Path(__file__).resolve().parent / "results"
-        results_directory.mkdir(exist_ok=True)
-
+    if plot_directory is not None:
+        plot_directory.mkdir(parents=True, exist_ok=True)
         fig, axs = plt.subplots(3, 1, sharex=True, figsize=(8, 10))
         axs[0].plot(t_pre, x_hist[:, 1], label="ego velocity")
         axs[0].plot(t_pre, lead_velocity_hist, "--", label="lead velocity")
@@ -215,8 +252,9 @@ def run_pretraining(system, olacp, config, plot=True):
             ax.legend()
         fig.suptitle("Pretraining: expert control")
         fig.savefig(
-            results_directory / "acc_pretraining_expert_control.png", dpi=300, bbox_inches="tight"
+            plot_directory / "acc_pretraining_expert_control.png", dpi=300, bbox_inches="tight"
         )
+        plt.close(fig)
 
         components = ((1, r"$w_2=d/m$"), (2, r"$w_3=\Delta v_l$"))
         fig, axs = plt.subplots(2, 1, sharex=True, figsize=(8, 7))
@@ -229,38 +267,31 @@ def run_pretraining(system, olacp, config, plot=True):
         axs[-1].set_xlabel("time (s)")
         fig.suptitle(r"Pretraining: $Y_\Theta(x)a_k$ versus true uncertainty")
         fig.savefig(
-            results_directory / "acc_pretraining_uncertainty_fit.png", dpi=300, bbox_inches="tight"
+            plot_directory / "acc_pretraining_uncertainty.png", dpi=300, bbox_inches="tight"
         )
+        plt.close(fig)
 
-        fig, ax = plt.subplots(1, 1, figsize=(8, 6))
-        ax.semilogy(t_pre, np.maximum(uncertainty_fitting_error, 1e-16), label="pretraining")
-        ax.set_ylabel("squared uncertainty fitting error")
+        fig, ax = plt.subplots(figsize=(8, 5))
+        ax.semilogy(t_pre, np.sqrt(uncertainty_fitting_error), linewidth=0.8)
+        ax.set_ylabel(r"$\|Y_{\hat{\Theta}_j}(x_t)a_k-w_t\|_2$")
         ax.set_xlabel("time (s)")
         ax.grid(True)
-        ax.legend()
-        fig.suptitle("Pretraining: uncertainty-model prediction loss")
+        fig.suptitle("Pretraining uncertainty fitting error")
         fig.savefig(
-            results_directory / "acc_pretraining_prediction_loss.png", dpi=300, bbox_inches="tight"
+            plot_directory / "acc_pretraining_uncertainty_fit.png", dpi=300, bbox_inches="tight"
         )
-
-        plt.show()
+        plt.close(fig)
 
     return olacp, history
 
 
-def run_cracbf_simulation(system, online_olacp, config, use_cp, use_adaptive, label=None):
-    """Run one main CRaCBF experiment"""
-    if bool(system.use_cp) != bool(use_cp) or bool(system.use_adaptive) != bool(use_adaptive):
-        raise ValueError(
-            "The ACC object must be constructed with the requested CP and adaptation flags"
-        )
-
+def run_cracbf_simulation(system, online_olacp, config, uncertainty, label):
+    """Run one controller on the trial's shared uncertainty schedule."""
+    use_cp = system.use_cp
+    use_adaptive = system.use_adaptive
     K = config["K"]
     I_length = config["I_length"]
     dt = config["dt"]
-    interval_duration = config["interval_duration"]
-    mass = config["mass"]
-    drag_coefficients = (config["beta_1"], config["beta_2"], config["beta_3"], config["beta_4"])
     nominal_lead_velocity = config["nominal_lead_velocity"]
     lead_velocity_scale = config["lead_velocity_scale"]
     u_min = config["u_min"]
@@ -268,9 +299,6 @@ def run_cracbf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     gamma_cbf_inv = config["Gamma_cbf_inv"]
     t_full = np.arange(K * I_length, dtype=float) * dt
     t_hist = t_full.copy()
-    run_label = label or (
-        f"{'ACP' if use_cp else 'No ACP'} + {'adaptive' if use_adaptive else 'non-adaptive'}"
-    )
     rho_divergence_threshold = config["rho_divergence_threshold"]
     if not np.isfinite(rho_divergence_threshold) or rho_divergence_threshold <= 0.0:
         raise ValueError("rho_divergence_threshold must be finite and positive")
@@ -281,33 +309,8 @@ def run_cracbf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     rho_divergence_event.terminal = True
     rho_divergence_event.direction = -1.0
 
-    environment_phase = 2.0 * np.pi * np.arange(K) / K / 2.0
-    decline_angle_schedule = np.zeros(K)
-    decline_angle_schedule[8:] = 10.0
-    d0_schedule = mass * config["gravity"] * np.sin(np.deg2rad(decline_angle_schedule))
-    wind_schedule = 10.0 * np.sin(0.7 * environment_phase - 0.2)
-    wind_schedule[8:] = 21.0
-    delta_lead_schedule = np.hstack((np.linspace(0.0, -4.199, 8), -4.199 * np.ones(K - 8)))
-
-    if np.any(np.diff(delta_lead_schedule) > 0.0):
-        raise ValueError("The main lead vehicle must continue slowing down")
-    true_a4_schedule = delta_lead_schedule / lead_velocity_scale
-    if np.any(true_a4_schedule < system.a_lb[3]) or np.any(true_a4_schedule > system.a_ub[3]):
-        raise ValueError("The online Delta v_l schedule is outside the a_4 bounds")
-
-    def schedule_index(t):
-        return min(int(np.floor(max(float(t), 0.0) / interval_duration)), K - 1)
-
-    def uncertainty_schedule(t):
-        index = schedule_index(t)
-        return {
-            "d0": d0_schedule[index],
-            "wind_velocity": wind_schedule[index],
-            "delta_lead_velocity": delta_lead_schedule[index],
-            "mass": mass,
-            "drag_coefficients": drag_coefficients,
-        }
-
+    set_uncertainty_schedule(system, uncertainty, config)
+    delta_lead_schedule = uncertainty["delta_lead_schedule"]
     online_olacp.clear_buffers()
     if online_olacp._representation_intervals:
         raise RuntimeError(
@@ -321,7 +324,6 @@ def run_cracbf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         raise RuntimeError("The online representation callback is bound to the wrong ACC object")
     if online_olacp.representation_loss_gradient.__self__ is not system:
         raise RuntimeError("The online loss-gradient callback is bound to the wrong ACC object")
-    system.uncertainty_schedule = uncertainty_schedule
     system.set_representation(online_olacp.Theta)
     initial_quantile = None
     if use_cp:
@@ -365,8 +367,8 @@ def run_cracbf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         u_hist[index] = float(held_u.item())
         u_ref_hist[index] = float(held_u_ref.item())
         a_hat_hist[index] = terminal_a_hat
-        schedule = schedule_index(sample_time)
-        lead_velocity_hist[index] = nominal_lead_velocity + delta_lead_schedule[schedule]
+        delta_lead = system.uncertainty_schedule(sample_time)["delta_lead_velocity"]
+        lead_velocity_hist[index] = nominal_lead_velocity + delta_lead
         rho_hist[index] = terminal_rho
         nu_hist[index] = system.nu_cbf(terminal_rho)
         if use_cp:
@@ -386,7 +388,6 @@ def run_cracbf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     failure_reason = None
     failure_time = None
     failure_rho = None
-    safety_violation_index = None
     last_sample_index = -1
 
     for sample_index, t in enumerate(t_full):
@@ -408,39 +409,23 @@ def run_cracbf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         tightened_margin_hist[sample_index] = h_hist[sample_index] - tightening
 
         if h_hist[sample_index] < 0.0:
-            safety_violation_index = sample_index
-            status = "safety_violation"
-            failure_reason = "safety_violation"
+            status = "cbf_violation"
+            failure_reason = "negative_cbf"
             failure_time = float(t)
             failure_rho = rho
-            estimated_lead_velocity = nominal_lead_velocity + lead_velocity_scale * a_hat[3]
-            print(
-                f"{run_label}: SAFETY VIOLATION h={h_hist[sample_index]:.3e} at t={t:.3f} s, "
-                f"actual v_l={lead_velocity_hist[sample_index]:.3f} m/s, "
-                f"CBF estimate={estimated_lead_velocity:.3f} m/s"
-            )
             break
-
-        # The unsafe baseline may leave the tightened set before its certificate crosses zero.
-        if sample_index % I_length == 0 and use_adaptive and use_cp:
-            if tightened_margin_hist[sample_index] < -1e-8:
-                raise ValueError(
-                    f"{run_label}: interval {interval_index + 1} starts outside the tightened set"
-                )
 
         u_ref = system.ctrl_nominal(x)
         try:
             u = system.ctrl_cracbf(x, a_hat, u_ref, rho)
         except ValueError as error:
-            if use_cp and not use_adaptive and str(error) == "solve_qp returns None":
-                status = "qp_failure"
-                failure_reason = "qp_no_solution"
-                failure_time = float(t)
-                failure_rho = rho
-                break
-            raise RuntimeError(
-                f"{run_label}: CRaCBF QP failed at t={t:.3f}, x={x}, a_hat={a_hat}, rho={rho:.3e}"
-            ) from error
+            if str(error) != "solve_qp returns None":
+                raise
+            status = "qp_failure"
+            failure_reason = "qp_no_solution"
+            failure_time = float(t)
+            failure_rho = rho
+            break
         u_ref_hist[sample_index] = u_ref.item()
         u_hist[sample_index] = u.item()
         xdot = system.dynamics(x, u, t)
@@ -468,12 +453,14 @@ def run_cracbf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
                 event_index = sample_index + 1
                 last_sample_index = event_index
                 x_ext = event_state
-                x, a_hat, rho = record_terminal_sample(
-                    event_index, failure_time, x_ext, u, u_ref
-                )
+                x, a_hat, rho = record_terminal_sample(event_index, failure_time, x_ext, u, u_ref)
                 break
             if not solution.success:
-                raise RuntimeError(solution.message)
+                status = "failed"
+                failure_reason = solution.message
+                failure_time = float(t)
+                failure_rho = rho
+                break
             x_ext = solution.y[:, -1]
             x = x_ext[: system.xdim]
             a_hat = x_ext[system.xdim : system.xdim + system.adim]
@@ -493,7 +480,7 @@ def run_cracbf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
                 )
             break
         if not np.all(np.isfinite(x_ext)):
-            raise RuntimeError(f"{run_label}: the extended ACC state became non-finite")
+            raise RuntimeError(f"{label}: the extended ACC state became non-finite")
 
         if (sample_index + 1) % I_length == 0:
             online_olacp.estimate_uncertainty(dt)
@@ -507,11 +494,6 @@ def run_cracbf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
                 delta_hist.append(online_olacp.delta)
                 miscoverage_hist.append(miscoverage)
                 system.cp_quantile = online_olacp.compute_quantile()
-                print(
-                    f"{run_label}: interval={interval_index + 1:02d}, score={score:.3e}, "
-                    f"Q_used={quantile_hist[sample_index]:.3e}, "
-                    f"delta_next={online_olacp.delta:.3f}, miscoverage={miscoverage}"
-                )
             interval_start = sample_index - I_length + 1
             interval_slice = slice(interval_start, sample_index + 1)
             if use_adaptive:
@@ -543,21 +525,7 @@ def run_cracbf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
             x_hist[last_sample_index], t_hist[last_sample_index]
         )
 
-    if status != "completed":
-        partial_start = len(interval_times) * I_length
-        partial_stop = last_sample_index + 1
-        partial_slice = slice(partial_start, partial_stop)
-        partial_z_b = np.empty(partial_stop - partial_start)
-        for local_index, history_index in enumerate(range(partial_start, partial_stop)):
-            a_tilde = a_hat_hist[history_index] - online_olacp.a_k
-            partial_z_b[local_index] = nu_hist[history_index] * h_hist[history_index]
-            partial_z_b[local_index] -= 0.5 * a_tilde @ gamma_cbf_inv @ a_tilde
-        z_b_hist[partial_slice] = partial_z_b
-        partial_time = t_full[partial_slice]
-        z_b_bound_hist[partial_slice] = partial_z_b[0] * np.exp(
-            -system.cbf_rate * (partial_time - partial_time[0])
-        )
-
+    # Interval fits and their certificate bounds are undefined for an unfinished interval.
     sample_count = last_sample_index + 1
     t = t_hist[:sample_count]
     x_hist = x_hist[:sample_count]
@@ -582,28 +550,22 @@ def run_cracbf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     score_hist = np.asarray(score_hist)
     delta_hist = np.asarray(delta_hist)
     miscoverage_hist = np.asarray(miscoverage_hist)
-    safety_violated = safety_violation_index is not None
 
     expected_control_mask = np.ones(len(t), dtype=bool)
-    if safety_violated or status == "qp_failure":
+    if status in ("cbf_violation", "qp_failure"):
         expected_control_mask[-1] = False
-    if safety_violated:
-        if h_hist[-1] >= 0.0 or np.any(h_hist[:-1] < 0.0):
-            raise RuntimeError(f"{run_label}: inconsistent safety-termination index")
-    elif status == "completed" and (
-        np.min(h_hist) < -1e-6 or np.min(physical_margin_hist) < -1e-6
-    ):
-        raise RuntimeError(f"{run_label}: safety was violated without terminating")
+    if status == "completed" and np.min(h_hist) < 0.0:
+        raise RuntimeError(f"{label}: negative CBF without termination")
     if not np.array_equal(np.isfinite(u_hist), expected_control_mask):
-        raise RuntimeError(f"{run_label}: invalid CRaCBF input history")
+        raise RuntimeError(f"{label}: invalid CRaCBF input history")
     if not np.array_equal(np.isfinite(u_ref_hist), expected_control_mask):
-        raise RuntimeError(f"{run_label}: invalid nominal input history")
+        raise RuntimeError(f"{label}: invalid nominal input history")
     issued_u = u_hist[expected_control_mask]
     if issued_u.size and (np.min(issued_u) < u_min - 1e-6 or np.max(issued_u) > u_max + 1e-6):
-        raise RuntimeError(f"{run_label}: CRaCBF input bounds were violated")
+        raise RuntimeError(f"{label}: CRaCBF input bounds were violated")
     projection_radius = np.max(np.linalg.norm(a_hat_hist - system.a_center, axis=1))
     if projection_radius > system.a_hat_norm_max + 1e-6:
-        raise RuntimeError(f"{run_label}: CRaCBF parameter projection was violated")
+        raise RuntimeError(f"{label}: CRaCBF parameter projection was violated")
     if status == "completed":
         expected_intervals = K
     elif status == "diverged":
@@ -611,53 +573,29 @@ def run_cracbf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
     else:
         expected_intervals = last_sample_index // I_length
     if len(interval_times) != expected_intervals:
-        raise RuntimeError(f"{run_label}: unexpected number of completed intervals")
+        raise RuntimeError(f"{label}: unexpected number of completed intervals")
     if not np.allclose(system.Theta_hat, online_olacp.Theta):
-        raise RuntimeError(f"{run_label}: OLACP representation was not propagated to the ACC")
+        raise RuntimeError(f"{label}: OLACP representation was not propagated to the ACC")
     fitted_count = expected_intervals * I_length if use_adaptive else sample_count
     if not np.all(np.isfinite(true_uncertainty_hist)) or any(
         not np.all(np.isfinite(history[:fitted_count]))
         for history in (uncertainty_fitting_error, fitted_uncertainty_hist)
     ):
-        raise RuntimeError(f"{run_label}: an uncertainty history is incomplete")
+        raise RuntimeError(f"{label}: an uncertainty history is incomplete")
 
     activation = np.clip(u_ref_hist, u_min, u_max) - u_hist > 1e-3
     activation_indices = np.flatnonzero(activation)
     activation_time = float(t[activation_indices[0]]) if activation_indices.size else None
-    ego_peak_index = int(np.argmax(x_hist[:, 1]))
-    minimum_gap_index = int(np.argmin(x_hist[:, 2]))
-    if status == "completed":
-        if activation_time is None:
-            raise RuntimeError(f"{run_label}: the CRaCBF never modifies the nominal input")
-        if x_hist[ego_peak_index, 1] <= x_hist[0, 1] + 1.0:
-            raise RuntimeError(f"{run_label}: the ego vehicle did not initially accelerate")
-        if abs(t[ego_peak_index] - activation_time) > 0.25:
-            raise RuntimeError(f"{run_label}: CRaCBF intervention did not cause the velocity peak")
-        if x_hist[-1, 1] >= x_hist[ego_peak_index, 1] - 1.0:
-            raise RuntimeError(f"{run_label}: the ego vehicle did not slow after intervention")
-        if use_adaptive and use_cp and np.min(tightened_margin_hist) < -1e-6:
-            raise RuntimeError(f"{run_label}: the tightened CRaCBF set was violated")
-
     true_a4_hist = (lead_velocity_hist - nominal_lead_velocity) / lead_velocity_scale
-    if safety_violated:
-        safety_status = f"terminated at h={h_hist[-1]:.3e}"
-    elif status == "qp_failure":
-        safety_status = f"QP returned no solution at t={failure_time:.3f} s"
-    else:
-        safety_status = "safety maintained"
-    activation_text = (
-        f"active at t={activation_time:.3f} s"
-        if activation_time is not None
-        else "never active"
-    )
-    print(
-        f"{run_label}: lead={lead_velocity_hist[0]:.3f}->{lead_velocity_hist[-1]:.3f} m/s, "
-        f"CRaCBF {activation_text}, peak v={x_hist[ego_peak_index, 1]:.3f} m/s, "
-        f"minimum z={x_hist[minimum_gap_index, 2]:.3f} m, {safety_status}, status={status}"
-    )
-
-    result = {
-        "label": run_label,
+    metrics = {
+        "min_h": float(np.min(h_hist)),
+        "min_gap": float(np.min(x_hist[:, 2])),
+        "min_physical_margin": float(np.min(physical_margin_hist)),
+        "min_tightened_margin": float(np.min(tightened_margin_hist)),
+        "max_control": float(np.max(np.abs(issued_u))) if issued_u.size else np.nan,
+    }
+    return {
+        "label": label,
         "use_cp": bool(use_cp),
         "use_adaptive": bool(use_adaptive),
         "initial_quantile": initial_quantile,
@@ -691,27 +629,56 @@ def run_cracbf_simulation(system, online_olacp, config, use_cp, use_adaptive, la
         "failure_time": failure_time,
         "failure_rho": failure_rho,
         "rho_divergence_threshold": rho_divergence_threshold,
-        "safety_violated": safety_violated,
-        "safety_violation_time": float(t[-1]) if safety_violated else None,
+        "cbf_violated": metrics["min_h"] < 0.0,
+        "gap_violated": metrics["min_physical_margin"] < 0.0,
         "activation_time": activation_time,
-        "d0_schedule": d0_schedule,
-        "wind_schedule": wind_schedule,
-        "delta_lead_schedule": delta_lead_schedule,
-        "desired_velocity": config["desired_velocity"],
-        "z_min": system.z_min,
-        "u_min": u_min,
-        "u_max": u_max,
-        "interval_duration": interval_duration,
+        "metrics": metrics,
         "final_theta": online_olacp.Theta.copy(),
     }
-    return result
 
 
-def main():
-    """Run pretraining, save its plots, and simulate the controller settings."""
+def run_trial(seed, *, config, base_params, pretrained_olacp, total_scores):
+    uncertainty = generate_uncertainty(seed, config["K"])
+    trial_params = dict(base_params, Theta_init=pretrained_olacp.Theta)
+    settings = (
+        ("ACP + adaptive", True, True),
+        ("No ACP + adaptive", False, True),
+        ("ACP + non-adaptive", True, False),
+        ("No ACP + non-adaptive", False, False),
+    )
+    results = {}
+    for label, use_cp, use_adaptive in settings:
+        system = ACC(dict(trial_params, use_cp=use_cp, use_adaptive=use_adaptive))
+        run_olacp = copy.deepcopy(pretrained_olacp)
+        if use_cp and not use_adaptive:
+            run_olacp.S_cal.clear()
+            run_olacp.S_cal.extend(total_scores)
+        results[label] = run_cracbf_simulation(system, run_olacp, config, uncertainty, label)
+    return {"uncertainty": uncertainty, "results": results}
+
+
+def print_trial_diagnostics(trial, number, total):
+    lines = [f"\nTrial {number}/{total} (seed {trial['uncertainty']['seed']})"]
+    for label, result in trial["results"].items():
+        metrics = result["metrics"]
+        reason = result["failure_reason"]
+        detail = f" ({reason})" if reason else ""
+        lines.append(
+            f"  {label}: status={result['status']}{detail}, t_final={result['t'][-1]:.3f} s, "
+            f"min h={metrics['min_h']:.3e}, min gap={metrics['min_gap']:.3f} m, "
+            f"min tightened margin={metrics['min_tightened_margin']:.3e}, "
+            f"max|u|={metrics['max_control']:.2f} N"
+        )
+    print("\n".join(lines), flush=True)
+
+
+def main(num_trials=30, *, results_directory=RESULTS_DIRECTORY, workers=1):
+    """Pretrain once and compare all four controllers on each random ACC trial."""
+    if num_trials < 1:
+        raise ValueError("num_trials must be positive")
     K_pre = 40
     N_cal = 30
-    K = 12
+    K = 40
     B = 4
     dt = 0.01
     interval_duration = 2.0
@@ -736,6 +703,8 @@ def main():
     delta_target = 0.1
     delta_init = 0.1
     theta_seed = 11
+    pretraining_seed = 0
+    trial_seeds = list(range(60_000, 60_000 + num_trials))
 
     mass = 1000.0
     gravity = 9.81
@@ -777,6 +746,15 @@ def main():
         "acp_lr": acp_lr,
         "delta_target": delta_target,
         "delta_init": delta_init,
+        "theta_seed": theta_seed,
+        "pretraining_seed": pretraining_seed,
+        "trial_seeds": trial_seeds,
+        "peak_decline_range": PEAK_DECLINE_RANGE,
+        "peak_wind_range": PEAK_WIND_RANGE,
+        "peak_slowdown_range": PEAK_SLOWDOWN_RANGE,
+        "lead_slowdown_follows_grade": True,
+        "start_range": START_RANGE,
+        "rise_range": RISE_RANGE,
         "mass": mass,
         "gravity": gravity,
         "beta_1": beta_1,
@@ -812,25 +790,24 @@ def main():
         "lead_velocity_scale": lead_velocity_scale,
         "cbf_smoothing_epsilon": 0.02,
         "z_min": 10.0,
-        "T_h": 0.45,
+        "T_h": 0.6,
         "Gamma_cbf": gamma_cbf,
         "a_ub": a_ub,
         "a_lb": a_lb,
         "a_hat_norm_max": a_hat_norm_max,
         "epsilon": projection_epsilon,
         "eta_cbf": 1.0,
-        "cbf_rate": 7.0,
+        "cbf_rate": 1.5,
         "u_max": u_max,
         "u_min": u_min,
         "dt": dt,
     }
 
+    pretraining_uncertainty = generate_uncertainty(pretraining_seed, K_pre)
     pretrain_params = dict(base_params, use_cp=False, use_adaptive=False)
     pretrain_system = ACC(pretrain_params)
 
-    def representation_lr(update_index):
-        return 0.1 / (B * I_length) / psi_reference[:, None] / np.sqrt(update_index)
-
+    lr_scale = 0.1 / (B * I_length) / psi_reference[:, None]
     olacp = OLACP(
         [],
         N_cal=N_cal,
@@ -840,83 +817,58 @@ def main():
         buffer_maxlen=I_length,
         Theta_init=theta_init,
         representation_period=B,
-        representation_lr=representation_lr,
+        representation_lr=partial(representation_lr, scale=lr_scale),
         Theta_lb=theta_lb,
         Theta_ub=theta_ub,
         Y_Theta=pretrain_system.Y_Theta,
         representation_loss_gradient=pretrain_system.representation_loss_gradient,
     )
-    pretrained_olacp, pretraining_history = run_pretraining(
-        pretrain_system, olacp, config, plot=True
-    )
-    pretrained_theta = pretrained_olacp.Theta.copy()
-    pretrained_a_k = pretrained_olacp.a_k.copy()
-    pretrained_scores = np.asarray(pretrained_olacp.S_cal).copy()
-    pretrained_delta = float(pretrained_olacp.delta)
-    pretrained_interval_index = int(pretrained_olacp.interval_index)
-    pretrained_update_index = int(pretrained_olacp.representation_update_index)
-
-    pretrained_total_scores = pretraining_history["total_uncertainty_score_hist"][-N_cal:]
-    settings = (
-        ("ACP + adaptive", True, True),
-        ("No ACP + adaptive", False, True),
-        ("ACP + non-adaptive", True, False),
-        ("No ACP + non-adaptive", False, False),
-    )
-    results = {}
-    for label, use_cp, use_adaptive in settings:
-        run_params = dict(
-            base_params,
-            Theta_init=pretrained_theta.copy(),
-            use_cp=use_cp,
-            use_adaptive=use_adaptive,
+    results_directory = Path(results_directory)
+    with plt.ioff():
+        pretrained_olacp, pretraining_history = run_pretraining(
+            pretrain_system, olacp, config, pretraining_uncertainty, results_directory
         )
-        run_system = ACC(run_params)
-        run_olacp = copy.deepcopy(pretrained_olacp)
-        if np.shares_memory(run_olacp.Theta, pretrained_olacp.Theta):
-            raise RuntimeError(f"{label}: online and pretrained OLACP objects share Theta memory")
-        if use_cp and not use_adaptive:
-            run_olacp.S_cal.clear()
-            run_olacp.S_cal.extend(pretrained_total_scores)
-        results[label] = run_cracbf_simulation(
-            run_system, run_olacp, config, use_cp, use_adaptive, label=label
-        )
+    pretraining_history["uncertainty"] = pretraining_uncertainty
 
-    if not np.array_equal(pretrained_olacp.Theta, pretrained_theta):
-        raise RuntimeError("A main simulation mutated the pretrained Theta")
-    if not np.array_equal(pretrained_olacp.a_k, pretrained_a_k):
-        raise RuntimeError("A main simulation mutated the pretrained a_k")
-    if not np.array_equal(np.asarray(pretrained_olacp.S_cal), pretrained_scores):
-        raise RuntimeError("A main simulation mutated the pretrained calibration set")
-    if pretrained_olacp.delta != pretrained_delta:
-        raise RuntimeError("A main simulation mutated the pretrained adaptive delta")
-    if pretrained_olacp.interval_index != pretrained_interval_index:
-        raise RuntimeError("A main simulation mutated the pretrained interval index")
-    if pretrained_olacp.representation_update_index != pretrained_update_index:
-        raise RuntimeError("A main simulation mutated the pretrained representation-update index")
+    # Each controller binds its callbacks to its own plant before the rollout.
+    pretrained_olacp.Y_Theta = None
+    pretrained_olacp.representation_loss_gradient = None
+    run = partial(
+        run_trial,
+        config=config,
+        base_params=base_params,
+        pretrained_olacp=pretrained_olacp,
+        total_scores=pretraining_history["total_uncertainty_score_hist"][-N_cal:],
+    )
+    trials = [None] * num_trials
+    if workers > 1:
+        with ProcessPoolExecutor(max_workers=min(workers, num_trials)) as pool:
+            futures = {pool.submit(run, seed): i for i, seed in enumerate(trial_seeds)}
+            for future in as_completed(futures):
+                i = futures[future]
+                trials[i] = future.result()
+                print_trial_diagnostics(trials[i], i + 1, num_trials)
+    else:
+        for i, seed in enumerate(trial_seeds):
+            trials[i] = run(seed)
+            print_trial_diagnostics(trials[i], i + 1, num_trials)
 
-    results_directory = Path(__file__).resolve().parent / "results"
-    results_directory.mkdir(exist_ok=True)
-    results_filename = results_directory / "sim_acc_cracbf_results.pkl"
+    results_filename = results_directory / "sim_acc_cracbf_trials.pkl"
     with results_filename.open("wb") as stream:
         pickle.dump(
             {
                 "config": config,
                 "base_params": base_params,
                 "pretraining_history": pretraining_history,
-                "results": results,
+                "trials": trials,
             },
             stream,
             protocol=pickle.HIGHEST_PROTOCOL,
         )
     print(f"Saved results to {results_filename}")
 
-    if results["ACP + adaptive"]["safety_violated"]:
-        raise RuntimeError("The ACP + adaptive run unexpectedly violated safety")
-    if not results["No ACP + non-adaptive"]["safety_violated"]:
-        raise RuntimeError("The No ACP + non-adaptive run unexpectedly maintained safety")
-    return pretraining_history, results
+    return pretraining_history, trials
 
 
 if __name__ == "__main__":
-    main()
+    main(workers=10)
