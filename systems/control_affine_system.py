@@ -228,21 +228,62 @@ class ControlAffineSystem:
         raise NotImplementedError("Nominal control not implemented.")
 
     # Control laws
-    def ctrl_craclf(self, x, a_hat_clf, u_ref, use_slack=True):
-        """CRaCLF-QP with smoothly scaled conformal tightening.
+    def _add_input_bounds(self, G, h, u_ref):
+        """Append hard bounds on u = u_ref + du to the correction QP."""
+        if "u_min" not in self.params and "u_max" not in self.params:
+            return G, h
 
-        Minimize 0.5 * ||u - u_ref||**2 + 0.5 * weight_slack * slack**2,
-        using the C2 goal-ball scaling with radius clf_goal_radius. Setting
-        u_ref to zero gives the min-norm policy. Optional input bounds apply
-        only when u_min or u_max is explicitly included in params.
+        # Any trailing slack variable has zero coefficient in the actuator constraints.
+        selector = np.eye(self.udim, G.shape[1])
+        for name, sign in (("u_min", -1.0), ("u_max", 1.0)):
+            if name not in self.params:
+                continue
+            bound = np.asarray(self.params[name], dtype=float).reshape(-1)
+            if bound.size not in (1, self.udim) or not np.all(np.isfinite(bound)):
+                raise ValueError(f"{name} must be finite and scalar or have length {self.udim}")
+            G = np.vstack((G, sign * selector))
+            h = np.concatenate((h, sign * (bound - u_ref)))
+        return G, h
+
+    def _solve_correction_qp(
+        self, u_ref, H, A, b, *, use_slack, failure_message="solve_qp returns None"
+    ):
+        """Minimize 0.5 * du.T @ H @ du + 0.5 * weight_slack * s**2 for u = u_ref + du.
+
+        The controller supplies A @ du <= b + s. With slack disabled, s is fixed
+        at zero and omitted from the QP. Input bounds always apply to the full u.
         """
+        u_ref = u_ref.ravel()
+        if use_slack:
+            P = np.zeros((self.udim + 1, self.udim + 1))
+            P[:self.udim, :self.udim] = H
+            P[-1, -1] = self.weight_slack
+            G = np.zeros((2, self.udim + 1))
+            G[0, :self.udim] = A.ravel()
+            G[:, -1] = -1.0  # A @ du - s <= b and -s <= 0
+            h = np.array([b, 0.0])
+        else:
+            P = H
+            G = A
+            h = np.array([b])
 
-        #NOTE: using reshape to enforce correct shape
+        G, h = self._add_input_bounds(G, h, u_ref)
+        solution = solve_qp(P, np.zeros(len(P)), G, h, solver="quadprog")
+        if solution is None:
+            raise ValueError(failure_message)
+        u = (u_ref + solution[:self.udim]).reshape(self.udim, 1)
+        slack = solution[-1] if use_slack else 0.0
+        return u, slack
+
+    def ctrl_craclf(self, x, a_hat_clf, u_ref, use_slack=True):
+        """Minimize the input correction with C2 goal-ball scaling of the CLF tightening."""
+
+        u_ref = np.asarray(u_ref, dtype=float).reshape(self.udim)
         V = self.clf(x, a_hat_clf)
         LfV = self.lf_clf(x, a_hat_clf)
-        LgV = self.lg_clf(x, a_hat_clf).reshape(1,self.udim)
-        LYV = self.lY_clf(x, a_hat_clf).reshape(1,self.adim)
-        dclfdx = self.dclfdx(x, a_hat_clf).reshape(self.xdim,1)
+        LgV = self.lg_clf(x, a_hat_clf).reshape(1, self.udim)
+        LYV = self.lY_clf(x, a_hat_clf).reshape(1, self.adim)
+        dclfdx = self.dclfdx(x, a_hat_clf).reshape(self.xdim, 1)
 
         if self.use_cp:
             if not np.isfinite(self.cp_quantile) or self.cp_quantile < 0.0:
@@ -253,68 +294,12 @@ class ControlAffineSystem:
         else:
             tightening = 0.0
 
-        if use_slack:
-            # Constraints: A[u; slack] <= b
-            A = np.hstack([LgV, np.array([[-1]])])
-        else:
-            A = LgV
+        A = LgV
+        b = (-LfV - LYV @ a_hat_clf - tightening - self.clf_rate * V - A @ u_ref).item()
+        return self._solve_correction_qp(u_ref, np.eye(self.udim), A, b, use_slack=use_slack)
 
-        b = (-LfV
-            -LYV @ a_hat_clf
-            -tightening
-            -self.clf_rate * V
-        )
-
-        if "u_max" in self.params:
-            A = np.vstack([A, np.hstack([np.eye(self.udim), np.zeros((self.udim, 1))])]) if use_slack else np.vstack([A, np.eye(self.udim)])
-            umax = self.params["u_max"]
-            if np.isscalar(umax):
-                b = np.vstack([b, umax * np.ones((self.udim, 1))])
-            elif umax.shape == (self.udim, 1) or umax.shape == (self.udim,):
-                b = np.vstack([b, umax.reshape(-1, 1)])
-            else:
-                raise ValueError("params['u_max'] should be either a scalar or an (udim, 1) array")
-
-        if "u_min" in self.params:
-            A = np.vstack([A, np.hstack([-np.eye(self.udim), np.zeros((self.udim, 1))])]) if use_slack else np.vstack([A, -np.eye(self.udim)])
-            umin = self.params["u_min"]
-            if np.isscalar(umin):
-                b = np.vstack([b, -umin * np.ones((self.udim, 1))])
-            elif umin.shape == (self.udim, 1) or umin.shape == (self.udim,):
-                b = np.vstack([b, -umin.reshape(-1, 1)])
-            else:
-                raise ValueError("params['u_min'] should be either a scalar or an (udim, 1) array")
-
-        # Solve QP: min_u 0.5 u^T P u + f^T u subject to A u <= b
-        if use_slack:
-            P = np.block([
-                [np.eye(self.udim), np.zeros((self.udim, 1))],
-                [np.zeros((1, self.udim)), self.weight_slack],
-            ])
-            f = np.concatenate([-u_ref, [0]])
-
-            # Enforce slack >= 0
-            A = np.vstack([A, np.hstack([np.zeros((1, self.udim)), np.array([[-1.0]])])])
-            b = np.vstack([b, np.array([[0.0]])])
-        else:
-            P = np.eye(self.udim)
-            f = -u_ref
-
-        qp_sol = solve_qp(P=P, q=f, G=A, h=b, solver='quadprog')
-        if qp_sol is None:
-            raise ValueError("solve_qp returns None")
-        
-        if use_slack:
-            u_qp = qp_sol[: self.udim].reshape(self.udim, 1)
-            slack = qp_sol[-1]
-        else:
-            u_qp = qp_sol.reshape(self.udim, 1)
-            slack = 0.0
-
-        return u_qp, slack
-    
     def ctrl_cracbf(self, x, a_hat_cbf, u_ref, rho_cbf):
-        """CRaCBF QP Controller"""
+        """Minimize the input correction subject to the hard CRaCBF constraint."""
 
         x = np.asarray(x, dtype=float).reshape(self.xdim)
         a_hat_cbf = np.asarray(a_hat_cbf, dtype=float).reshape(self.adim)
@@ -323,14 +308,13 @@ class ControlAffineSystem:
 
         h = self.cbf(x, a_hat_cbf)
         Lfh = self.lf_cbf(x, a_hat_cbf)
-        Lgh = self.lg_cbf(x, a_hat_cbf).reshape(1,self.udim)
-        LYh = self.lY_cbf(x, a_hat_cbf).reshape(1,self.adim)
-        dcbfdx = self.dcbfdx(x, a_hat_cbf).reshape(self.xdim,1)
-        
-        dcbfda = self.dcbfda(x, a_hat_cbf).reshape(self.adim,1)
+        Lgh = self.lg_cbf(x, a_hat_cbf).reshape(1, self.udim)
+        LYh = self.lY_cbf(x, a_hat_cbf).reshape(1, self.adim)
+        dcbfdx = self.dcbfdx(x, a_hat_cbf).reshape(self.xdim, 1)
+        dcbfda = self.dcbfda(x, a_hat_cbf).reshape(self.adim, 1)
 
         if self.use_cp:
-            tightening =  self.cp_quantile * np.linalg.norm(dcbfdx, 2)
+            tightening = self.cp_quantile * np.linalg.norm(dcbfdx, 2)
         else:
             tightening = 0.0
 
@@ -343,12 +327,12 @@ class ControlAffineSystem:
                 self.epsilon,
                 self.Gamma_cbf,
             )
-        
-            correction_term = -self.eta_cbf/(h + self.eta_cbf).item() * (dcbfda.T @ a_hat_cbf_dot).item()
+            correction_term = (
+                -self.eta_cbf / (h + self.eta_cbf).item() * (dcbfda.T @ a_hat_cbf_dot).item()
+            )
         else:
             correction_term = 0.0
 
-        # A u <= b
         A = -Lgh
         b = (
             Lfh
@@ -356,60 +340,19 @@ class ControlAffineSystem:
             - tightening
             + float(self.cbf_rate) * (h - 0.5 / self.nu_cbf(rho_cbf) * self.safe_set_tightening)
             - correction_term
-        )
-        if "u_max" in self.params:
-            A = np.vstack([A, np.eye(self.udim)])
-            umax = self.params["u_max"]
-            if np.isscalar(umax):
-                b = np.hstack([b, umax * np.ones(self.udim)])
-            elif np.asarray(umax).shape in {
-                (self.udim, 1),
-                (self.udim,),
-            }:
-                b = np.hstack([b, np.asarray(umax).reshape(-1)])
-            else:
-                raise ValueError("params['u_max'] should be either a scalar or an (udim, 1) array")
-        if "u_min" in self.params:
-            A = np.vstack([A, -np.eye(self.udim)])
-            umin = self.params["u_min"]
-            if np.isscalar(umin):
-                b = np.hstack([b, -umin * np.ones(self.udim)])
-            elif np.asarray(umin).shape in {
-                (self.udim, 1),
-                (self.udim,),
-            }:
-                b = np.hstack([b, -np.asarray(umin).reshape(-1)])
-            else:
-                raise ValueError("params['u_min'] should be either a scalar or an (udim, 1) array")
+            - A @ u_ref
+        ).item()
+        u, _ = self._solve_correction_qp(u_ref, np.eye(self.udim), A, b, use_slack=False)
+        return u
 
-        # Solve QP: min_u 0.5 * u^T P u + f^T u  subject to A u <= b
-        P = np.eye(self.udim)
-        f = -u_ref
-        A = np.asarray(A, dtype=float).reshape(-1, self.udim)
-        b = np.asarray(b, dtype=float).reshape(-1)
-        qp_sol = solve_qp(P=P, q=f, G=A, h=b, solver='quadprog')
-        if qp_sol is None:
-            raise ValueError("solve_qp returns None")
-        u_qp = qp_sol.reshape(-1,1)
-
-        return u_qp
-    
     def ctrl_craccm(
         self, x, a_hat_ccm, x_d, u_d, geodesic_solver, use_qpsolvers=True, use_slack=True,
         verify_geodesic=False,
     ):
-        """Minimize corrective state-rate magnitude with smooth conformal tightening.
+        """Minimize the squared norm of g(x) @ du with u_d as the reference.
 
-        The slack QP minimizes 0.5 * du.T @ (g.T @ g) @ du + 0.5 * weight_slack
-        * slack**2 subject to A @ du + C <= slack and slack >= 0. Without slack,
-        it uses the same input cost and offset C, subject to A @ du + C <= 0.
-        No identity regularization or sampling-dependent input weight is added.
-        The existing quadprog backend requires a positive-definite g.T @ g.
+        The quadprog backend requires a positive-definite g.T @ g.
         """
-        # x: current state
-        # x_d: desired state
-        # u_d: desired control input; u_d.shape = (self.udim,) or (self.udim, 1)
-
         if use_slack and (not np.isfinite(self.weight_slack) or self.weight_slack <= 0.0):
             raise ValueError("CRaCCM requires a finite, strictly positive weight_slack")
 
@@ -421,17 +364,17 @@ class ControlAffineSystem:
         # Compute geodesic
         self.calc_geodesic(geodesic_solver, x, x_d, a_hat_ccm, verify_geodesic)
 
-        gamma_s1_M_x = self.gamma_s[:, -1].reshape(1,-1) @ np.linalg.inv(self.W_fcn(x, a_hat_ccm))
-        gamma_s0_M_d = self.gamma_s[:, 0].reshape(1,-1) @ np.linalg.inv(self.W_fcn(x_d, a_hat_ccm))
-        
+        gamma_s1_M_x = self.gamma_s[:, -1].reshape(1, -1) @ np.linalg.inv(self.W_fcn(x, a_hat_ccm))
+        gamma_s0_M_d = self.gamma_s[:, 0].reshape(1, -1) @ np.linalg.inv(self.W_fcn(x_d, a_hat_ccm))
+
         f_x = np.asarray(self.f(x), dtype=float).reshape(self.xdim, 1)
         f_d = np.asarray(self.f(x_d), dtype=float).reshape(self.xdim, 1)
         g_x = np.asarray(self.g(x), dtype=float).reshape(self.xdim, self.udim)
         g_d = np.asarray(self.g(x_d), dtype=float).reshape(self.xdim, self.udim)
 
         if self.use_adaptive:
-            Y_x_a = (self.Y(x) @ a_hat_ccm).reshape(-1,1)
-            Y_d_a = (self.Y(x_d) @ a_hat_ccm).reshape(-1,1)
+            Y_x_a = (self.Y(x) @ a_hat_ccm).reshape(-1, 1)
+            Y_d_a = (self.Y(x_d) @ a_hat_ccm).reshape(-1, 1)
         else:
             Y_x_a = np.zeros((self.xdim, 1))
             Y_d_a = np.zeros((self.xdim, 1))
@@ -445,48 +388,29 @@ class ControlAffineSystem:
             tightening = tightening_scale * np.linalg.norm(gamma_s1_M_x) * self.cp_quantile
         else:
             tightening = 0.0
-        
-        B = (gamma_s1_M_x @ (f_x + g_x @ u_d + Y_x_a)
+
+        # Both endpoint dynamics already include the reference input u_d.
+        b = -(
+            gamma_s1_M_x @ (f_x + g_x @ u_d + Y_x_a)
             - gamma_s0_M_d @ (f_d + g_d @ u_d + Y_d_a)
-            + self.ccm_rate * self.Erem).item()
-        constraint_offset = B + tightening
-        input_weight = g_x.T @ g_x
+            + self.ccm_rate * self.Erem
+            + tightening
+        ).item()
+        H = g_x.T @ g_x
 
-        if use_qpsolvers is True: 
-            if use_slack:
-                P = np.zeros((self.udim + 1, self.udim + 1))
-                P[:self.udim, :self.udim] = input_weight
-                P[-1, -1] = self.weight_slack
-                q = np.zeros(self.udim + 1)
-                G = np.vstack([np.hstack([A, np.array([[-1.0]])]),
-                               np.hstack([np.zeros((1, self.udim)), np.array([[-1.0]])]),
-                ])
-                h = np.array([-constraint_offset, 0.0])
-                qp_sol = solve_qp(P, q, G, h, solver = 'quadprog')
-                if qp_sol is None:
-                    raise ValueError("The CRaCCM QP solver did not return a solution")
-                u_qp = qp_sol[0:self.udim].reshape(-1,1)
-                slack = float(qp_sol[-1])
-            else:
-                if constraint_offset > 0.0 and not np.any(A):
-                    raise ValueError("The no-slack CRaCCM QP is infeasible at zero authority")
-                P = input_weight
-                q = np.zeros(self.udim)
-                G = A
-                h = np.array([-constraint_offset])
-                qp_sol = solve_qp(P, q, G, h, solver = 'quadprog')
-                if qp_sol is None:
-                    raise ValueError("The no-slack CRaCCM QP has no solution; it may be infeasible")
-                u_qp = qp_sol.reshape(-1,1)
-                slack = 0.0
-            
-        else:
-            # Analytic solution
-            raise ValueError(f"Analytic QP solution for CRaCCM is not supported for now")
-
-        uc = u_d + u_qp
-
-        return uc, slack
+        if not use_qpsolvers:
+            raise ValueError("Analytic QP solution for CRaCCM is not supported for now")
+        if not use_slack and b < 0.0 and not np.any(A):
+            raise ValueError("The no-slack CRaCCM QP is infeasible at zero authority")
+        failure_message = (
+            "The CRaCCM QP solver did not return a solution"
+            if use_slack
+            else "The no-slack CRaCCM QP has no solution; it may be infeasible"
+        )
+        u, slack = self._solve_correction_qp(
+            u_d, H, A, b, use_slack=use_slack, failure_message=failure_message
+        )
+        return u, float(slack)
 
     # Solve for geodesics for CCM-based controllers
     def calc_geodesic(self, solver, x, x_d, a_hat_ccm=None, verify_geodesic=False):

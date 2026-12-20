@@ -520,7 +520,6 @@ def run_craccm_simulation(system, online_olacp, config, uncertainty, label):
                 use_qpsolvers=config["use_qpsolvers"],
                 use_slack=True,
                 verify_geodesic=config["verify_geodesic"],
-                enforce_input_limits=True,
             )
         except ValueError as error:
             if str(error) != "The CRaCCM QP solver did not return a solution":
