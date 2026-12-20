@@ -79,15 +79,9 @@ def run_pretraining(system, olacp, config, plot=True):
     for interval_index in range(K_pre):
         wind = schedule_values[:, interval_index]
         payload = rng.uniform(*config["pretrain_payload_range"])
-        phase = rng.uniform(0, 2 * np.pi)
 
         def uncertainty_schedule(_t):
-            return {
-                "wind_velocity": wind,
-                "payload": payload,
-                "phase": phase,
-                "residual_scale": config["residual_scale"],
-            }
+            return {"wind_velocity": wind, "payload": payload}
 
         system.uncertainty_schedule = uncertainty_schedule
         for interval_sample_index in range(I_length):
@@ -323,7 +317,7 @@ def run_craccm_simulation(system, online_olacp, config, use_cp, use_adaptive, la
 
     def uncertainty_schedule(t):
         index = int(np.floor(max(float(t), 0.0) / interval_duration)) % wind_pattern.shape[1]
-        return {"wind_velocity": wind_pattern[:, index], "residual_scale": config["residual_scale"]}
+        return {"wind_velocity": wind_pattern[:, index]}
 
     system.uncertainty_schedule = uncertainty_schedule
     online_olacp.clear_buffers()
@@ -819,7 +813,6 @@ def main():
         "payload_physical_boost": payload_physical_boost,
         "gamma_regularization": gamma_regularization,
         "wind_scale": 1.0,
-        "residual_scale": 20.0,
         "rho_divergence_threshold": 1e4,
         "geodesic_degree": 2,
         "geodesic_nodes": 4,

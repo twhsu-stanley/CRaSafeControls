@@ -161,21 +161,12 @@ class QUADROTOR_9D(ControlAffineSystem):
             raise ValueError("Theta_hat must be finite")
         self.Theta_hat = Theta_hat.copy()
 
-    def uncertainty_model(self, x, t, wind_velocity, payload=0.11, phase=0.4, residual_scale=1.0):
-        """Return quadratic wind drag, a payload bias, and smooth residuals."""
+    def uncertainty_model(self, x, t, wind_velocity, payload=0.11):
+        """Return quadratic wind drag, payload bias, and wind-induced roll and pitch rates."""
         x = np.asarray(x, dtype=float).reshape(self.xdim)
         wind = np.asarray(wind_velocity, dtype=float).reshape(3)
-        noise = np.array([
-            0.008 * np.sin(0.71 * t + phase),
-            0.008 * np.cos(0.53 * t + 0.3 + phase),
-            0.006 * np.sin(0.37 * t + 0.2 + phase),
-            0.003 * np.sin(0.43 * t + phase),
-            0.003 * np.cos(0.39 * t + phase),
-        ])
-        if not np.all(np.isfinite(wind)) or not np.all(np.isfinite(noise)):
-            raise ValueError("uncertainty schedules and noise must be finite")
-        if residual_scale < 0:
-            raise ValueError("residual_scale must be nonnegative")
+        if not np.all(np.isfinite(wind)):
+            raise ValueError("wind_velocity must be finite")
 
         roll, pitch, yaw = x[6:9]
         cp, sp = np.cos(roll), np.sin(roll)
@@ -191,9 +182,9 @@ class QUADROTOR_9D(ControlAffineSystem):
         drag_body = -beta * v_rel * np.abs(v_rel)
 
         uncertainty = np.zeros(self.xdim)
-        uncertainty[3:6] = R @ drag_body - 9.81 * payload * R[:, 2] + residual_scale * noise[:3]
-        uncertainty[6] = 0.04 * wind[0] + residual_scale * (noise[3] + 0.002 * np.sin(pitch))
-        uncertainty[7] = -0.04 * wind[1] + residual_scale * (noise[4] + 0.002 * np.sin(roll))
+        uncertainty[3:6] = R @ drag_body - 9.81 * payload * R[:, 2]
+        uncertainty[6] = 0.04 * wind[0]
+        uncertainty[7] = -0.04 * wind[1]
         return uncertainty
 
     def dynamics(self, x, u, t=0.0):
