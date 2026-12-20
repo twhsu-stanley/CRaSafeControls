@@ -9,7 +9,7 @@ from matplotlib.ticker import MaxNLocator
 
 RESULTS_DIRECTORY = Path(__file__).resolve().parent / "results"
 RESULTS_FILENAME = "sim_pendubot_craclf_trials.pkl"
-TRIAL_NUMBER = 30  # One-based trial number for the single-trial comparison.
+TRIAL_NUMBER = 5  # One-based trial number for the single-trial comparison.
 SHOW_FIGURES = False  # Set to False to save all figures without opening plot windows.
 
 
@@ -53,7 +53,7 @@ def plot_craclf_results(
                 raise RuntimeError(f"{label}: comparison {schedule_name} does not match")
 
     styles = {label: comparison_style(run) for label, run in items}
-    maximum_time = max(float(result["t"][-1]) for _, result in items)
+    maximum_time = max(float(result["t"][-1]) for _, result in items) or 1.0
     figures = []
     setting_columns = min(2, len(items))
     setting_rows = (len(items) + setting_columns - 1) // setting_columns
@@ -96,10 +96,10 @@ def plot_craclf_results(
     figures.append(fig)
     for label, result in items:
         style = styles[label]
-        control_axes[0].plot(result["t"], result["u_hist"], label=label, **style)
-        slack = np.maximum(result["slack_hist"], 1e-12)
-        control_axes[1].semilogy(result["t"], slack, label=label, **style)
+        control_axes[0].step(result["t"], result["u_hist"], where="post", label=label, **style)
+        control_axes[1].plot(result["t"], result["slack_hist"], label=label, **style)
     control_axes[0].set_ylabel("torque (N m)")
+    control_axes[1].set_yscale("log", nonpositive="mask")
     control_axes[1].set_ylabel("QP slack")
     control_axes[1].set_xlabel("time (s)")
     for ax in control_axes:
@@ -113,7 +113,7 @@ def plot_craclf_results(
     panels = fig.subfigures(setting_rows, setting_columns, squeeze=False)
     for (label, result), panel in zip(items, panels.flat):
         style = styles[label]
-        result_end_time = float(result["t"][-1])
+        result_end_time = float(result["t"][-1]) or maximum_time
         adim = result["a_hat_hist"].shape[1]
         axs = panel.subplots(adim + 2, 1, sharex=True)
         panel.suptitle(label)
@@ -143,7 +143,7 @@ def plot_craclf_results(
         panels = fig.subfigures(1, len(acp_items), squeeze=False)
         for (label, result), panel in zip(acp_items, panels.flat):
             color = styles[label]["color"]
-            result_end_time = float(result["t"][-1])
+            result_end_time = float(result["t"][-1]) or maximum_time
             axs = panel.subplots(3, 1, sharex=True)
             panel.suptitle(label)
             times = result["interval_times"]
@@ -174,7 +174,8 @@ def plot_craclf_results(
     fig, ax = plt.subplots(figsize=(8, 4))
     figures.append(fig)
     for component, wind_label in enumerate((r"$v_{w,x}$", r"$v_{w,z}$")):
-        ax.step(reference["t"], reference["wind_hist"][:, component], where="post", label=wind_label)
+        wind = reference["wind_hist"][:, component]
+        ax.step(reference["t"], wind, where="post", label=wind_label)
     ax.set_xlim(0.0, maximum_time)
     ax.set_ylabel("wind velocity (m/s)")
     ax.set_xlabel("time (s)")
@@ -189,6 +190,7 @@ def plot_craclf_results(
         residual = result["fitted_uncertainty_hist"] - result["true_uncertainty_hist"]
         fit_ax.plot(result["t"], np.linalg.norm(residual, axis=1), label=label, **styles[label])
     fit_ax.set_xlim(0.0, maximum_time)
+    fit_ax.set_yscale("log", nonpositive="mask")
     fit_ax.set_xlabel("time (s)")
     fit_ax.set_ylabel(r"$\|Y_{\hat{\Theta}_j}(x_t)a_k-w_t\|_2$")
     fit_ax.grid(alpha=0.25)
@@ -203,7 +205,8 @@ def plot_craclf_results(
     results_directory.mkdir(parents=True, exist_ok=True)
     for figure in figures:
         filename = results_directory / f"{figure.get_label()}.{file_format}"
-        figure.savefig(filename, format=file_format, dpi=300, bbox_inches="tight")
+        with plt.rc_context({"agg.path.chunksize": 1500}):
+            figure.savefig(filename, format=file_format, dpi=300, bbox_inches="tight")
         if not SHOW_FIGURES:
             plt.close(figure)
     print(f"Saved {len(figures)} {file_format.upper()} figures to {results_directory}")
@@ -232,7 +235,10 @@ def controller_settings(runs, config, base_params):
                 continue
             value = params[key]
             if np.ndim(value) == 2 and np.array_equal(value, np.diag(np.diag(value))):
-                value = f"diag({np.diag(value)})"
+                diagonal = np.array2string(np.diag(value), precision=8, suppress_small=False)
+                value = f"diag({diagonal})"
+            elif isinstance(value, (float, np.floating)):
+                value = f"{value:.10g}"
             fields.append(f"{key} = {value}")
         lines.append("    ".join(fields))
 
@@ -245,7 +251,24 @@ def controller_settings(runs, config, base_params):
     row("a_lb", "a_ub", "a_hat_norm_max")
     lines.extend(("", "Timing, learning and ACP"))
     row("dt", "interval_duration", "I_length", "K", "main_initial_state")
+    row("x_norm_divergence_threshold", "rho_divergence_threshold")
+    if "pretrain_initial_state" in config:
+        row("pretrain_initial_state")
+        row("pretrain_excitation_amplitude", "pretrain_excitation_frequency")
     row("K_pre", "B", "N_cal", "acp_lr", "delta_init", "delta_target")
+    row("theta_seed", "pretraining_seed")
+    if "base_speed_range" in config:
+        lines.extend(("", "One-minus-cosine gust (m/s, tilt either side of downward vertical)"))
+        row("base_speed_range", "peak_speed_range", "wind_tilt_deg")
+        lines.append("Timing in intervals, with equal rise and fall times")
+        row("gust_start_range", "gust_rise_range")
+        row("trial_seeds")
+    elif "wind_speed_max" in config:
+        lines.extend(("", "Wind schedules (speed in m/s, angle from downward vertical)"))
+        row("wind_speed_min", "wind_speed_max", "horizontal_speed_max")
+        row("initial_wind_angle_max_deg", "wind_angle_max_deg")
+        row("wind_speed_step", "wind_angle_step_deg")
+        row("trial_seeds")
     return "\n".join(lines) + "\n"
 
 
@@ -261,19 +284,15 @@ def write_trial_summary(
         peak = np.mean([np.max(x) for x in windows])
         return f"{rms:.4f}", f"{peak:.4f}"
 
+    def mean_peak(runs, key):
+        peaks = [np.nanmax(np.abs(run[key])) for run in runs]
+        return f"{np.mean(peaks):.4f}"
+
     paired_runs = [trial["results"] for trial in trials]
-    completed_pairs = [
-        runs for runs in paired_runs if all(run["status"] == "completed" for run in runs.values())
-    ]
-    comparison = completed_pairs or paired_runs
-    if completed_pairs:
-        scope = f"RMS and peaks use {len(comparison)}/{len(trials)} trials completed by all."
-    else:
-        scope = "RMS and peaks use the shared time grid through the first stop in each trial."
     # Use only grid samples shared by all methods, even when a terminal event is off the grid.
     sample_counts = [
         int(np.floor(min(run["t"][-1] for run in runs.values()) / config["dt"] + 1e-8)) + 1
-        for runs in comparison
+        for runs in paired_runs
     ]
     start = config["I_length"]
     row = "{:<22} {:>8} {:>9} {:>12} {:>12} {:>10} {:>8} {:>10} {:>9} {:>9}".format
@@ -288,30 +307,45 @@ def write_trial_summary(
         ),
     ]
     lines.append("-" * len(lines[0]))
+    has_stops = min(sample_counts) < config["K"] * start
+    notes = []
+    full_rows = []
     for label in paired_runs[0]:
         runs = [pair[label] for pair in paired_runs]
         diverged = sum(run["status"] == "diverged" for run in runs)
-        samples = [(pair[label], n) for pair, n in zip(comparison, sample_counts)]
-        norms = [np.linalg.norm(run["x_hist"][:n], axis=1) for run, n in samples]
-        control = np.mean([np.max(np.abs(run["u_hist"][:n])) for run, n in samples])
-        slack = np.mean([np.max(run["slack_hist"][:n]) for run, n in samples])
+        failed = sum(run["status"] == "failed" for run in runs)
+        if failed:
+            notes.append(f"{label} had {failed} integration failures.")
+        norms = [np.linalg.norm(run["x_hist"], axis=1) for run in runs]
+        shared = [norm[:n] for norm, n in zip(norms, sample_counts)]
+        control = mean_peak(runs, "u_hist")
+        slack = mean_peak(runs, "slack_hist")
         coverage, quantile = "-", "-"
         if runs[0]["use_cp"]:
-            misses = [run["miscoverage_hist"] for run in runs]
-            full = [errors for errors in misses if len(errors) == config["K"]]
-            if full:
-                coverage = f"{1 - np.mean(full):.2%}"
-            peak_q = np.mean([np.max(run["quantile_hist"][:n]) for run, n in samples])
-            quantile = f"{peak_q:.4f}"
-        lines.append(row(
-            label, *state_columns(norms), *state_columns(norms, start), coverage,
-            f"{diverged}/{len(trials)}", f"{control:.4f}", f"{slack:.4f}", quantile,
-        ))
+            misses = np.concatenate([run["miscoverage_hist"] for run in runs])
+            if misses.size:
+                hits = misses.size - np.count_nonzero(misses)
+                coverage = f"{hits / misses.size:.2%}"
+                notes.append(f"{label} covered {hits}/{misses.size} scored intervals.")
+            quantile = mean_peak(runs, "quantile_hist")
+        metrics = (coverage, f"{diverged}/{len(trials)}", control, slack, quantile)
+        lines.append(row(label, *state_columns(shared), *state_columns(shared, start), *metrics))
+        if has_stops and all(run["status"] == "completed" for run in runs):
+            full_rows.append(row(
+                label, *state_columns(norms), *state_columns(norms, start), *metrics,
+            ))
     lines.extend((
-        "", scope,
+        "", f"State norms use shared samples through each trial's first stop (n={len(trials)}).",
         f"The k>=2 columns start at interval 2 (t = {start * config['dt']:g} s).",
-        f"Coverage uses runs with all {config['K']} scored intervals.",
+        "Torque, slack and quantile peaks use each controller's entire recorded run.",
+        *notes,
     ))
+    if full_rows:
+        horizon = config["K"] * start * config["dt"]
+        lines.extend((
+            "", f"Full {horizon:g} s comparison for controllers that completed every trial",
+            *lines[:3], *full_rows,
+        ))
     summary = "\n".join(lines) + "\n"
     print(summary, end="")
     if base_params is not None:
@@ -350,7 +384,7 @@ def plot_craclf_trials(
             color = colors[index % len(colors)]
             coverage_ax.set_title(label, loc="left")
             coverage_ax.axhline(target, color="gray", linestyle="--", label=r"Target $1-\delta$")
-            coverage_ax.plot(intervals, lower_bound, "k:", label="Theoretical lower bound")
+            coverage_ax.plot(intervals, lower_bound, "k:", label="Per-trial lower bound")
             coverage_sum = np.zeros(len(intervals))
             trial_counts = np.zeros_like(intervals)
             trial_label = "Individual trials"
@@ -366,16 +400,18 @@ def plot_craclf_trials(
                     linewidth=1, marker="." if count == 1 else None, label=trial_label,
                 )
                 trial_label = None
-                coverage_sum[:count] += trial_coverage
+                coverage_sum[:count] += 1 - misses
                 trial_counts[:count] += 1
 
             observed = trial_counts > 0
             if observed.any():
                 mean_intervals = intervals[observed]
-                mean_coverage = coverage_sum[observed] / trial_counts[observed]
+                # Keep scored intervals from trials that stopped before the current interval.
+                hits = np.cumsum(coverage_sum[observed])
+                mean_coverage = hits / np.cumsum(trial_counts[observed])
                 coverage_ax.step(
                     mean_intervals, mean_coverage, where="post", color=color, linewidth=2,
-                    marker="." if len(mean_intervals) == 1 else None, label="Mean across trials",
+                    marker="." if len(mean_intervals) == 1 else None, label="Pooled coverage",
                 )
             else:
                 coverage_ax.text(

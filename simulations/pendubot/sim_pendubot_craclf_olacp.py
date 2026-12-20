@@ -8,7 +8,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from functools import partial
 from pathlib import Path
 
-# Set thread limits before Matplotlib imports NumPy. Trials already run in separate processes.
+# Limit numerical libraries to one thread per worker before Matplotlib imports NumPy.
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 os.environ["MKL_NUM_THREADS"] = "1"
 os.environ["OMP_NUM_THREADS"] = "1"
@@ -24,34 +24,27 @@ from systems.pendubot.pendubot import Pendubot
 
 
 RESULTS_DIRECTORY = Path(__file__).resolve().parent / "results"
+BASE_SPEED_RANGE = (16.0, 20.0)  # m/s
+PEAK_SPEED_RANGE = (49.0, 50.0)  # m/s
+WIND_TILT_DEG = 13.0  # Left or right of downward vertical
+GUST_START_RANGE = (0, 3)  # Intervals before the gust starts
+GUST_RISE_RANGE = (6, 8)  # Intervals to peak, with an equal fall time
 
 
 def generate_uncertainty(seed, interval_count):
-    """Draw true plant parameters and one wind vector per interval."""
+    """Draw plant parameters and repeat a one-minus-cosine gust after an initial delay."""
     rng = np.random.default_rng(seed)
-    true_grav = rng.uniform(10.5, 11.5)
+    true_grav = rng.uniform(11.7, 12.0)
     true_damping = rng.uniform(0.02, 0.04, size=2)
 
-    speed_max = 12.0
-    angle_max = np.deg2rad(20.0)
-    horizontal_max = 1.5
-    step_max = np.array([1.0, np.deg2rad(2.0)])
-    wind_polar = np.empty((interval_count, 2))
-    speed = rng.uniform(0.0, speed_max)
-    tilt_limit = min(angle_max, np.arcsin(horizontal_max / max(speed, horizontal_max)))
-    wind_polar[0] = speed, rng.uniform(-tilt_limit, tilt_limit)
-    for k in range(1, interval_count):
-        previous = wind_polar[k - 1]
-        proposal = previous + rng.uniform(-step_max, step_max)
-        speed, angle = proposal
-        horizontal_speed = abs(speed * np.sin(angle))
-        valid = (
-            0.0 <= speed <= speed_max and abs(angle) <= angle_max
-            and horizontal_speed <= horizontal_max
-        )
-        wind_polar[k] = proposal if valid else previous
-
-    speed, angle = wind_polar.T
+    peak = rng.uniform(*PEAK_SPEED_RANGE)
+    base = rng.uniform(*BASE_SPEED_RANGE)
+    angle = np.deg2rad(WIND_TILT_DEG) * rng.choice([-1.0, 1.0])
+    rise = rng.integers(*GUST_RISE_RANGE, endpoint=True)
+    start = rng.integers(*GUST_START_RANGE, endpoint=True)
+    period = 2 * rise
+    phase = (np.maximum(np.arange(interval_count) - start, 0) % period) / period
+    speed = base + (peak - base) * np.sin(np.pi * phase)**2
     return {
         "seed": seed,
         "true_grav": true_grav,
@@ -89,7 +82,7 @@ def run_pretraining(system, olacp, config, wind_schedule, plot_directory=None):
 
     set_wind_schedule(system, wind_schedule, config["interval_duration"])
     system.set_representation(olacp.Theta)
-    x = config["main_initial_state"].copy()
+    x = config["pretrain_initial_state"].copy()
     x_hist = np.zeros((len(t_pre), system.xdim))
     u_hist = np.zeros(len(t_pre))
     wind_hist = np.zeros((len(t_pre), 2))
@@ -108,7 +101,7 @@ def run_pretraining(system, olacp, config, wind_schedule, plot_directory=None):
             u = pretraining_control(system, x, t, config)
 
             x_hist[sample_index] = x
-            u_hist[sample_index] = float(u.item())
+            u_hist[sample_index] = u.item()
             wind_hist[sample_index] = wind_schedule[interval_index]
             xdot = system.dynamics(x, u, t)
             olacp.add_data_to_buffers(x, system.dynamics_nominal(x, u), xdot=xdot)
@@ -118,7 +111,7 @@ def run_pretraining(system, olacp, config, wind_schedule, plot_directory=None):
                     lambda tau, state: system.dynamics(state, u, tau),
                     (t, t + dt),
                     x,
-                    method="RK45", #"LSODA", #
+                    method="RK45",
                     rtol=1e-7,
                     atol=1e-9,
                     t_eval=[t + dt],
@@ -237,21 +230,20 @@ def run_pretraining(system, olacp, config, wind_schedule, plot_directory=None):
         axs[-1].set_xlabel("time (s)")
         fig.suptitle(r"Pretraining: $Y_\Theta(x)a_k$ versus true uncertainty")
         fig.savefig(
-            plot_directory / "pendubot_pretraining_uncertainty_fit.png",
-            dpi=300,
-            bbox_inches="tight",
+            plot_directory / "pendubot_pretraining_uncertainty.png", dpi=300, bbox_inches="tight"
         )
         plt.close(fig)
 
-        fig, ax = plt.subplots(1, 1, figsize=(8, 6))
-        ax.semilogy(t_pre, np.maximum(uncertainty_fitting_error, 1e-16), label="pretraining")
-        ax.set_ylabel("squared uncertainty fitting error")
+        fig, ax = plt.subplots(figsize=(8, 6), layout="constrained")
+        ax.plot(t_pre, np.sqrt(uncertainty_fitting_error), linewidth=0.8)
+        ax.set_xlim(0.0, t_pre[-1])
+        ax.set_yscale("log", nonpositive="mask")
         ax.set_xlabel("time (s)")
-        ax.grid(True)
-        ax.legend()
-        fig.suptitle("Pretraining: uncertainty-model prediction loss")
+        ax.set_ylabel(r"$\|Y_{\hat{\Theta}_j}(x_t)a_k-w_t\|_2$")
+        ax.grid(alpha=0.25)
+        fig.suptitle("Pendubot uncertainty fitting error – Pretraining")
         fig.savefig(
-            plot_directory / "pendubot_pretraining_prediction_loss.png",
+            plot_directory / "pendubot_pretraining_uncertainty_fit.png",
             dpi=300,
             bbox_inches="tight",
         )
@@ -347,6 +339,7 @@ def run_craclf_simulation(system, online_olacp, config, wind_schedule, label):
     failure_rho = None
     last_sample_index = -1
 
+    u_ref = np.zeros(system.udim)
     for sample_index, t in enumerate(t_full):
         last_sample_index = sample_index
         x_hist[sample_index] = x
@@ -359,10 +352,9 @@ def run_craclf_simulation(system, online_olacp, config, wind_schedule, label):
         wind_hist[sample_index] = wind_schedule[sample_index // I_length]
         V_hist[sample_index] = float(system.clf(x, a_hat))
 
-        u_ref = np.zeros(system.udim)
         u, slack = system.ctrl_craclf(x, a_hat, u_ref, use_slack=True)
         u_ref_hist[sample_index] = float(u_ref.item())
-        u_hist[sample_index] = float(u.item())
+        u_hist[sample_index] = u.item()
         slack_hist[sample_index] = float(slack)
         xdot = system.dynamics(x, u, t)
         xdot_nom = system.dynamics_nominal(x, u)
@@ -582,14 +574,14 @@ def print_trial_diagnostics(trial, number, total):
 
 
 def main(num_trials=30, *, results_directory=RESULTS_DIRECTORY, workers=1):
-    """Pretrain once and compare the controllers on paired uncertainty draws."""
+    """Pretrain once and compare all four controllers on the same strong-wind trials."""
     if num_trials < 1:
         raise ValueError("num_trials must be positive")
     K_pre = 40
     N_cal = 32
-    K = 120
+    K = 40
     B = 4
-    dt = 0.01
+    dt = 0.001
     interval_duration = 2.0
     if not np.isfinite(dt) or dt <= 0.0:
         raise ValueError("dt must be finite and positive")
@@ -611,15 +603,15 @@ def main(num_trials=30, *, results_directory=RESULTS_DIRECTORY, workers=1):
     acp_lr = 0.01
     delta_target = 0.1
     delta_init = 0.1
-    theta_seed = 11
+    theta_seed = 18
     pretraining_seed = 0
-    trial_seeds = list(range(1000, 1000 + num_trials))
+    trial_seeds = list(range(50_000, 50_000 + num_trials))
 
     m1 = 1.0
-    m2 = 2.0
-    L1 = 1.0
-    L2 = 1.5
-    nominal_gravity = 9.0
+    m2 = 0.6
+    L1 = 1.4
+    L2 = 0.5
+    nominal_gravity = 9.8
 
     theta_lb = -10.0 * np.ones(Pendubot.theta_shape)
     theta_ub = 10.0 * np.ones(Pendubot.theta_shape)
@@ -631,7 +623,7 @@ def main(num_trials=30, *, results_directory=RESULTS_DIRECTORY, workers=1):
     projection_epsilon = 0.01
     a_hat_norm_max = 0.5 * np.linalg.norm(a_ub - a_lb, ord=2) + projection_epsilon
     # Normalize the CLF; the gain, eta and slack-weight formulas preserve the control law.
-    clf_scale = 1.0
+    clf_scale = 0.05
     effective_gamma_clf = 1e-4
     gamma_clf = (effective_gamma_clf / clf_scale) * np.eye(Pendubot.adim) / 5.0
 
@@ -649,11 +641,17 @@ def main(num_trials=30, *, results_directory=RESULTS_DIRECTORY, workers=1):
         "theta_seed": theta_seed,
         "pretraining_seed": pretraining_seed,
         "trial_seeds": trial_seeds,
-        "pretrain_excitation_amplitude": 6.0,
+        "base_speed_range": BASE_SPEED_RANGE,
+        "peak_speed_range": PEAK_SPEED_RANGE,
+        "wind_tilt_deg": WIND_TILT_DEG,
+        "gust_start_range": GUST_START_RANGE,
+        "gust_rise_range": GUST_RISE_RANGE,
+        "pretrain_initial_state": np.zeros(4),
+        "pretrain_excitation_amplitude": 3.0,
         "pretrain_excitation_frequency": 0.1,
         "pretrain_state_norm_max": 5.0,
-        "main_initial_state": np.array([0.10, -0.15, 0.0, 0.0]),
-        "x_norm_divergence_threshold": 5.0,
+        "main_initial_state": np.zeros(4),
+        "x_norm_divergence_threshold": 10.0,
         "rho_divergence_threshold": 1e6,
     }
     base_params = {
@@ -666,22 +664,23 @@ def main(num_trials=30, *, results_directory=RESULTS_DIRECTORY, workers=1):
         "I1": m1 * L1**2 / 12.0,
         "I2": m2 * L2**2 / 12.0,
         "grav": nominal_gravity,
-        "damping": np.array([0.20, 0.20]),
-        "L_w": 0.5,
-        "c_w": 0.15,
+        "damping": np.array([0.05, 0.30]),
+        "L_w": L1 / 2.0,
+        "c_w": 0.015,
+        "u_min": -5.0,
+        "u_max": 5.0,
         "Theta_init": theta_init.copy(),
-        "lqr_Q": clf_scale * np.diag([20.0, 20.0, 2.0, 2.0]),
-        "lqr_R": clf_scale * 0.1,
+        "lqr_Q": clf_scale * np.diag([0.3, 0.6, 0.6, 0.006]),
+        "lqr_R": clf_scale * 0.03,
         "Gamma_clf": gamma_clf,
         "a_ub": a_ub,
         "a_lb": a_lb,
         "a_hat_norm_max": a_hat_norm_max,
         "epsilon": projection_epsilon,
         "eta_clf": clf_scale * 10.0,
-        "clf_rate": 1.25,
-        "clf_goal_radius": 0.05,
-        # Allow slack near low control authority rather than nearly enforcing a hard constraint.
-        "weight_slack": 1e2 / clf_scale**2,
+        "clf_rate": 1.5,
+        "clf_goal_radius": 0.003,
+        "weight_slack": 300.0 / clf_scale**2,
         "dt": dt,
     }
 
@@ -759,4 +758,4 @@ def main(num_trials=30, *, results_directory=RESULTS_DIRECTORY, workers=1):
 
 
 if __name__ == "__main__":
-    main(workers=min(15, os.cpu_count() or 1))
+    main(workers=10)
