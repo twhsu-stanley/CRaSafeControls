@@ -577,9 +577,9 @@ def main(num_trials=30, *, results_directory=RESULTS_DIRECTORY, workers=1):
     """Pretrain once and compare all four controllers on the same strong-wind trials."""
     if num_trials < 1:
         raise ValueError("num_trials must be positive")
-    K_pre = 40
+    K_pre = 80
     N_cal = 32
-    K = 40
+    K = 100
     B = 4
     dt = 0.001
     interval_duration = 2.0

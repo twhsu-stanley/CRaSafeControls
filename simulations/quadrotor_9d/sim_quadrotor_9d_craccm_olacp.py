@@ -762,7 +762,7 @@ def main(num_trials=30, *, results_directory=RESULTS_DIRECTORY, workers=1):
         raise ValueError("num_trials must be positive")
     K_pre = 64
     N_cal = 32
-    K = 30
+    K = 80
     B = 4
     dt = 0.01
     interval_duration = 2.0
